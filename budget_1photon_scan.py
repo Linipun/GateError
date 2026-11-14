@@ -9,6 +9,9 @@ import scipy.optimize as opt
 
 import pandas as pd
 import sys
+import argparse
+import hashlib
+from gate_propagation import centered_quadratic_stark_shift, static_noise_fidelities
 
 h = 6.626e-34
 e = 1.602e-19
@@ -22,18 +25,33 @@ epi0 = 8.854e-12
 bohr_r = 5.291e-11
 
 
-result = 'result'
-os.makedirs(result,exist_ok=True)
+parser = argparse.ArgumentParser(description="Single-photon budget with nominal phase calibration")
+parser.add_argument("parameters", help="n,separation_um")
+parser.add_argument("--output", default="result")
+parser.add_argument("--samples", type=int, default=10000)
+parser.add_argument("--resolution", type=int, default=401, help="Grid nodes, including both endpoints")
+parser.add_argument("--seed", type=int, default=20261030)
+parser.add_argument("--rabis", nargs="+", type=float, default=None, help="Rabi frequencies in MHz")
+parser.add_argument("--atomic-config", help="Reuse matching saved polarizability and lifetime")
+args = parser.parse_args()
+arg = [float(v.strip()) for v in args.parameters.split(',')]
+if len(arg) != 2 or not arg[0].is_integer() or arg[1] <= 0:
+    parser.error("parameters must be integer n,positive separation_um")
+if args.samples < 2 or args.resolution < 3:
+    parser.error("Need at least two samples and three time nodes")
+result = args.output
+os.makedirs(result, exist_ok=True)
+rng = np.random.default_rng(args.seed)
 
 
 #### config #######
 atom_name = 'Cs'
-arg = eval('['+sys.argv[1]+']')
+
 l = 1
 j = 3/2
 mj = 3/2
 pulse_time= 7.65 #Omega_Rabi
-resolution = 200 # number of phase steps in the pulse
+resolution = args.resolution # N nodes define N-1 midpoint intervals
 lambda_rydberg = 0.319 #um
 # Effective detuning of the nP3/2 mj=1/2 leakage state from the mj=3/2 gate state, in rad/us.
 # Not a hyperfine splitting: a pi-polarised microwave resonantly dresses mj=1/2 with (n+1)S1/2
@@ -57,8 +75,8 @@ edc_zero = 0 #V/m
 
 bdc_fluc = 1e-3 #G
 
-num_samples =10000
-rin_strength = 1e-4
+num_samples = args.samples
+rin_strength = 2.5e-5   # <(dI/I)^2>, i.e. (0.005)^2 for 0.5% RMS intensity noise (was 1e-4 = 1%)
 
 f_hz_hz2 = 220
 f_range = 1e5 # Hz
@@ -88,7 +106,9 @@ trap_depth = 1000 #uK
 
 
 
-f_Rabis = np.linspace(2, 40, 20)
+f_Rabis = np.asarray(args.rabis if args.rabis is not None else np.linspace(2, 40, 20), dtype=float)
+if np.any(f_Rabis <= 0):
+    parser.error("Rabi frequencies must be positive")
 # f_Rabis = np.array([1.5])
 
 
@@ -98,11 +118,49 @@ elif atom_name == "Cs":
     atom = Caesium()
 blockade_mrad = find_blockade_Mrad(atom_name, n, atom_d)
 print('Blockade:', blockade_mrad/2/np.pi , 'MHz')
+
+# mj-pair blockades for the leakage model's (3/2,1/2) and (1/2,1/2) double-excitation states.
+# Without these the 9-level LeakageHamiltonians would use the (3/2,3/2) value for every pair,
+# which is wrong for the asymmetric (1/2-3/2) and (1/2-1/2) branches.  Loaded from
+# blockade_12_32.pkl (same as the 9-level leakage scan); falls back to (3/2,3/2) if missing.
+import pickle as _pickle
+from pathlib import Path as _Path
+with open(_Path(__file__).resolve().parent / 'blockade_12_32.pkl', 'rb') as _bf:
+    _mj_blockade = _pickle.load(_bf)
+
+def find_blockade_mj_Mrad(nn, d_um, m1, m2, theta=0.0, fallback=None):
+    """Blockade [Mrad/s] for the (m1,m2) mj pair at separation d_um (theta in deg)."""
+    rec = _mj_blockade.get(f'n{int(nn)}', {}).get((m1, m2), {}).get(theta)
+    if rec is None:
+        if fallback is not None:
+            print(f'[warn] blockade_12_32.pkl has no n={int(nn)} mj=({m1},{m2}); using (3/2,3/2) fallback')
+            return fallback
+        raise KeyError(f'blockade_12_32.pkl missing n={int(nn)} mj=({m1},{m2}) theta={theta}'
+                       f'; available n = {sorted(int(k[1:]) for k in _mj_blockade)}')
+    return np.interp(d_um, np.asarray(rec['r']), np.asarray(rec['B'])) * 1e3 * 2 * np.pi  # GHz -> Mrad/s
+
+blockade_31_mrad = find_blockade_mj_Mrad(n, atom_d, 0.5, 1.5, fallback=blockade_mrad)
+blockade_11_mrad = find_blockade_mj_Mrad(n, atom_d, 0.5, 0.5, fallback=blockade_mrad)
+print(f'  mj-pair blockades: (3/2,1/2)={blockade_31_mrad/2/np.pi:.2f} MHz, '
+      f'(1/2,1/2)={blockade_11_mrad/2/np.pi:.2f} MHz')
 R_lifetime = atom.getStateLifetime(n=n,l=l,j=j,temperature=300, includeLevelsUpTo=n+20,s=0.5)*1e6
 m_atom = atom.mass
 if HF_split is None:
     HF_split = (atom.getZeemanEnergyShift(l=1, j=3/2, mj=3/2, magneticFieldBz=Bz/10000)-
                 atom.getZeemanEnergyShift(l=1, j=3/2, mj=1/2, magneticFieldBz=Bz/10000))/hbar/1e6
+atomic_config_provenance = None
+if args.atomic_config:
+    atomic_path = Path(args.atomic_config).resolve()
+    saved = json.loads(atomic_path.read_text())["config"]
+    if (saved["atom_name"] != atom_name or saved["n"] != n
+        or saved["Bz_G"] != Bz or saved["atom_d_um"] != atom_d
+        or (saved["l"], saved["j"], saved["mj"]) != (l, j, mj)):
+        raise ValueError("Saved atomic configuration does not match this operating point")
+    alpha_dc = saved["alpha_dc_MHz_per_Vcm2"]
+    if not np.isclose(R_lifetime, saved["derived"]["R_lifetime_us"], rtol=1e-4):
+        raise ValueError("Saved lifetime does not match current ARC calculation")
+    atomic_config_provenance = dict(path=str(atomic_path), sha256=hashlib.sha256(atomic_path.read_bytes()).hexdigest(), current_arc_lifetime_us=float(R_lifetime))
+    R_lifetime = saved["derived"]["R_lifetime_us"]
 if alpha_dc is None:
     calc = StarkMap(atom)
     calc.defineBasis(n=n, l=1, j=1.5, mj=1.5, nMin=n - 20, nMax=n + 30, maxL=5, Bz=Bz / 10000)
@@ -152,6 +210,7 @@ RIN_1photon = []
 E_1photon = []
 B_1photon = []
 doppler_1photon = []
+detuning_1photon = []
 decay_1photon = []
 infids_motion_blockade1 = []
 infids_motion_rabi1 = []
@@ -159,6 +218,9 @@ leakage1 = []
 scattering1 = []
 rabi_1photon = []
 efield_fluc_1photon = []
+infids_motion_joint1 = []
+mc_statistics = []
+pulse_records = []
 
 Omega_Rabis = 2 * np.pi * f_Rabis
 sigma_r = sigma_r_um(T_atom, trap_depth, w0_trap)
@@ -168,7 +230,7 @@ ds, c1, c2, = sample_pair_distances(
     sigma_r=sigma_r,
     sigma_z=sigma_z,
     x_offset=atom_d,
-    rng=None
+    rng=rng
 )
 x1 = c1['x']
 y1 = c1['y']
@@ -179,9 +241,24 @@ z2 = c2['z']
 rabi = np.sqrt(relative_gaussian_beam_intensity(0, 0, 0-atom_d/2, w0_rydberg, lambda_rydberg))
 rabis1 = np.sqrt(relative_gaussian_beam_intensity(x1, z1, y1-atom_d/2, w0_rydberg, lambda_rydberg))/rabi
 rabis2 = np.sqrt(relative_gaussian_beam_intensity(x2-atom_d, z2, y2+atom_d/2, w0_rydberg, lambda_rydberg))/rabi
+# Doppler width in rad/us for the component along the excitation beam.
+doppler_rms = (2 * np.pi / (lambda_rydberg * 1e-6)
+               * np.sqrt(kb * (T_atom * 1e-6) / m_atom) / 1e6)
+
+# Linearize the transition's Zeeman shift about Bz. The ground clock state
+# is the upper hyperfine level with m_F=0.
+b_step_G = 0.01
+ground_hz, f_ground, mf_ground = atom.breitRabi(
+    atom.groundStateN, 0, 0.5, (Bz + np.array([-b_step_G, b_step_G])) * 1e-4,
+)
+clock_level = (f_ground == atom.I + 0.5) & (mf_ground == 0)
+ground_slope = np.diff(ground_hz[:, clock_level], axis=0).item() / (2 * b_step_G)
+rydberg_slope = atom.getZeemanEnergyShift(l=l, j=j, mj=mj, magneticFieldBz=1e-4) / h
+zeeman_slope = (rydberg_slope - ground_slope) * 2 * np.pi / 1e6
+
 for Omega_Rabi in Omega_Rabis:
     print('Omega:', Omega_Rabi / 2 / np.pi)
-    H_gen1 = Hamiltonians(Omega_Rabi1=Omega_Rabi, blockade_inf=False, blockade=blockade_mrad, r_lifetime=R_lifetime,
+    H_gen1 = Hamiltonians(Omega_Rabi1=Omega_Rabi, fidelity_metric="haar", blockade_inf=False, blockade=blockade_mrad, r_lifetime=R_lifetime,
                           Delta1=0,
                           Stark1=0, Stark2=0, resolution=resolution, r_lifetime2=R_lifetime, pulse_time=pulse_time)
     PhaseGuess = [2 * np.pi * 0.1122, 1.0431, -0.7318, 0]
@@ -196,13 +273,21 @@ for Omega_Rabi in Omega_Rabis:
     infid_TO_theory = opt_out.fun
     # print('Infidelity after optimizer:', infid_TO_theory)
     # print('phase parameter', phase_params1)
-    H_gen1 = Hamiltonians(Omega_Rabi1=Omega_Rabi, blockade_inf=False, blockade=blockade_mrad, r_lifetime=1e10, Delta1=0,
-                          Stark1=0, Stark2=0, resolution=resolution, r_lifetime2=1e10, pulse_time=pulse_time)
+    H_gen1 = Hamiltonians(Omega_Rabi1=Omega_Rabi, fidelity_metric="haar", blockade_inf=False, blockade=blockade_mrad, r_lifetime=np.inf, Delta1=0,
+                          Stark1=0, Stark2=0, resolution=resolution, r_lifetime2=np.inf, pulse_time=pulse_time)
     time, phase, dt = phase_cosine_generate(*phase_params1, H_gen1.pulse_time, H_gen1.resolution)
     fid1, global_phi = H_gen1.return_fidel(phases=phase, dt=dt)
     infid_TO1 = 1 - fid1
     # print(infid_TO1)
     TO_1.append(infid_TO1)
+    nominal_phase = global_phi
+    pulse_records.append(dict(omega_MHz=float(Omega_Rabi / (2*np.pi)),
+                              parameters=phase_params1.tolist(),
+                              nominal_phase_correction=[float(nominal_phase.real), float(nominal_phase.imag)],
+                              optimizer_success=bool(opt_out.success),
+                              optimizer_message=str(opt_out.message),
+                              grid_nodes=resolution, intervals=resolution-1,
+                              duration_us=float((resolution-1)*dt/Omega_Rabi)))
 
     o_f = build_Oseq(phases=phase, dt=dt, B=blockade_mrad/Omega_Rabi, is_intensity=False)
     o_I = build_Oseq(phases=phase, dt=dt, B=blockade_mrad/Omega_Rabi, is_intensity=True)
@@ -253,75 +338,53 @@ for Omega_Rabi in Omega_Rabis:
     efield_fluc_1photon.append(efield_fluc_contribution)
 
 
-    infids_decay = (2.95 / (Omega_Rabi)) / R_lifetime
+    H_decay = Hamiltonians(Omega_Rabi1=Omega_Rabi, fidelity_metric="haar", blockade_inf=False,
+                           blockade=blockade_mrad, r_lifetime=R_lifetime, r_lifetime2=R_lifetime,
+                           Delta1=0, Stark1=0, Stark2=0, resolution=resolution, pulse_time=pulse_time)
+    decay_fidelity, _ = H_decay.return_fidel(phases=phase, dt=dt, phase_corrections=nominal_phase)
+    infids_decay = fid1 - decay_fidelity
     decay_1photon.append(infids_decay)
 
 
-    # k_eff = 2*pi/lambda of the Rydberg beam (single 319 nm photon), in rad/s to match delta_edc/delta_bdc
-    doppler_shift = 2 * np.pi / (lambda_rydberg * 1e-6) * np.sqrt(kb * (T_atom * 1e-6) / m_atom)
-    # print('doppler shift:', doppler_shift / 2 / np.pi, 'Hz')
+    electric_shift = centered_quadratic_stark_shift(
+        rng.normal(0, edc_fluc, num_samples), edc_zero, edc_fluc, alpha_dc,
+    )
+    magnetic_shift = zeeman_slope * rng.normal(0, bdc_fluc, num_samples)
+    doppler1, doppler2 = rng.normal(0, doppler_rms, size=(2, num_samples))
+    common_shift = electric_shift + magnetic_shift
+    detuning_cases = {
+        "efield": (electric_shift, None),
+        "bfield": (magnetic_shift, None),
+        "doppler": (doppler1, doppler2),
+        "joint": (common_shift + doppler1, common_shift + doppler2),
+    }
+    detuning_samples = {
+        name: fid1 - static_noise_fidelities(
+            Omega_Rabi, blockade_mrad, shift1, 1, 1,
+            phase, dt, nominal_phase, metric="haar", detuning2=shift2,
+        )
+        for name, (shift1, shift2) in detuning_cases.items()
+    }
+    infids_detuning = detuning_samples["joint"].mean()
+    detuning_std = detuning_samples["joint"].std(ddof=1)
+    detuning_1photon.append(infids_detuning)
+    E_1photon.append(detuning_samples["efield"].mean())
+    B_1photon.append(detuning_samples["bfield"].mean())
+    doppler_1photon.append(detuning_samples["doppler"].mean())
 
-    delta_edc = abs(-1 / 2 * alpha_dc * 1e6 * ((edc_zero + edc_fluc) ** 2 - edc_zero ** 2)) * 2 * np.pi
-    # print('Electric DC fluctuation:', delta_edc / 2 / np.pi, 'Hz')
-
-    delta_bdc = atom.getZeemanEnergyShift(l=1, j=3 / 2, mj=3 / 2, magneticFieldBz=bdc_fluc / 10000) / hbar
-    # print('Magnetic DC fluctuation:', delta_bdc / 2 / np.pi, 'Hz')
-
-    total_shift = np.sqrt(delta_bdc ** 2 + delta_edc ** 2 + doppler_shift ** 2)
-    # print('Total DC detuning fluctuation:', total_shift / 2 / np.pi, 'Hz')
-    detunings = total_shift / 1e6
-    # print('delta/Ω:', detunings)
-    # print('==============')
-    infids_s = []
-    for i in range(num_samples):
-        d = sample_gaussian(detunings)
-        H_gen = Hamiltonians(Omega_Rabi1=Omega_Rabi, blockade_inf=False, blockade=blockade_mrad, r_lifetime=10e9,
-                             Delta1=d,
-                             Stark1=0, Stark2=0, resolution=resolution, r_lifetime2=10e9, pulse_time=pulse_time)
-        fid, global_phi = H_gen.return_fidel(phases=phase, dt=dt)
-        infids_s.append(1 - fid)
-    infids_s = np.asarray(infids_s)
-    infids_detuning = np.mean(infids_s) - infid_TO1
-    infids_detiuning_std = infids_s.std(ddof=1)
-
-    infids_bdc = delta_bdc ** 2 / total_shift ** 2 * infids_detuning
-    infids_edc = delta_edc ** 2 / total_shift ** 2 * infids_detuning
-    infids_doppler = doppler_shift ** 2 / total_shift ** 2 * infids_detuning
-
-    # print(f'total error due to detuning: {infids_detuning} +/- {infids_detiuning_std}')
-    # print('error due to E field: {}'.format(infids_edc))
-    # print('error due to B field: {}'.format(infids_bdc))
-    # print('error due to doppler: {}'.format(infids_doppler))
-    E_1photon.append(infids_edc)
-    B_1photon.append(infids_bdc)
-    doppler_1photon.append(infids_doppler)
-
-    infids_s1 = []
-    infids_blockade =[]
-    infids_rabi =[]
-    for rabi1, rabi2, d in zip(rabis1, rabis2, ds):
-        blockade = find_blockade_Mrad(atom_name, n, d)
-        # total
-        H_gen = Hamiltonians(Omega_Rabi1=Omega_Rabi, blockade_inf=False, blockade=blockade, r_lifetime=10e9, Delta1=0,
-                             Stark1=0, Stark2=0, resolution=resolution, r_lifetime2=10e9, pulse_time=pulse_time)
-        fid, global_phi = H_gen.asym_return_fidel(phases=phase, dt=dt, omega1_scale=rabi1, omega2_scale=rabi2)
-        infids_s1.append(1 - fid)
-
-        H_gen_block = Hamiltonians(Omega_Rabi1=Omega_Rabi, blockade_inf=False, blockade=blockade, r_lifetime=10e9,
-                                   Delta1=0,
-                                   Stark1=0, Stark2=0, resolution=resolution, r_lifetime2=10e9, pulse_time=pulse_time)
-        fid, global_phi = H_gen_block.asym_return_fidel(phases=phase, dt=dt, omega1_scale=1, omega2_scale=1)
-        infids_blockade.append(1 - fid)
-
-        H_gen_rabi = Hamiltonians(Omega_Rabi1=Omega_Rabi, blockade_inf=False, blockade=blockade_mrad, r_lifetime=10e9,
-                                  Delta1=0,
-                                  Stark1=0, Stark2=0, resolution=resolution, r_lifetime2=10e9, pulse_time=pulse_time)
-        fid, global_phi = H_gen_rabi.asym_return_fidel(phases=phase, dt=dt, omega1_scale=rabi1, omega2_scale=rabi2)
-        infids_rabi.append(1 - fid)
-
+    sampled_blockades = find_blockade_Mrad(atom_name, n, ds)
+    infids_s1 = 1 - static_noise_fidelities(
+        Omega_Rabi, sampled_blockades, 0, rabis1, rabis2,
+        phase, dt, nominal_phase, metric="haar")
+    infids_blockade = 1 - static_noise_fidelities(
+        Omega_Rabi, sampled_blockades, 0, 1, 1,
+        phase, dt, nominal_phase, metric="haar")
+    infids_rabi = 1 - static_noise_fidelities(
+        Omega_Rabi, blockade_mrad, 0, rabis1, rabis2,
+        phase, dt, nominal_phase, metric="haar")
     infids_s1 = np.asarray(infids_s1)
     infids_motion = np.mean(infids_s1) - infid_TO1
-    infids_motion_std = infids_s.std(ddof=1)
+    infids_motion_std = infids_s1.std(ddof=1)
 
     infids_blockade = np.asarray(infids_blockade)
     infids_motion_blockade = np.mean(infids_blockade) - infid_TO1
@@ -331,30 +394,37 @@ for Omega_Rabi in Omega_Rabis:
     infids_motion_rabi = np.mean(infids_rabi) - infid_TO1
     infids_motion_rabi_std = infids_rabi.std(ddof=1)
 
+    infids_motion_joint1.append(infids_motion)
+    mc_statistics.append(dict(detuning_sem=float(detuning_std / np.sqrt(num_samples)),
+                              motion_joint_sem=float(infids_motion_std / np.sqrt(num_samples)),
+                              total_sem=float(np.hypot(detuning_std, infids_motion_std) / np.sqrt(num_samples))))
     infids_motion_rabi1.append(infids_motion_rabi)
     infids_motion_blockade1.append(infids_motion_blockade)
-    H_gen1 = LeakageHamiltonians(Omega_Rabi1=Omega_Rabi, blockade_inf=False,
-    blockade=blockade_mrad, r_lifetime=10e9,
+    H_gen1 = LeakageHamiltonians(Omega_Rabi1=Omega_Rabi, fidelity_metric="haar", blockade_inf=False,
+    blockade=blockade_mrad, blockade_31=blockade_31_mrad, blockade_11=blockade_11_mrad,
+    r_lifetime=np.inf,
                                  Delta1=0,
-                                 Stark1=0, Stark2=0, resolution=resolution, r_lifetime2=10e9,
+                                 Stark1=0, Stark2=0, resolution=resolution, r_lifetime2=np.inf,
                                  pulse_time=pulse_time,
                                  mj12_split=HF_split)
-    fid_with_leak, global_phi = H_gen1.return_fidel(phases=phase, dt=dt)
+    fid_with_leak, global_phi = H_gen1.return_fidel(phases=phase, dt=dt, phase_corrections=nominal_phase)
     leakage_mj = (1 - fid_with_leak) - infid_TO1
     leakage1.append(leakage_mj)
 
     # Off-resonant / photoionization scattering is NOT modelled; this is a placeholder, not a computed bound.
     scattering1.append(np.nan)
-    total = infid_TO1+infids_motion_blockade+infids_motion_rabi+leakage_mj+infids_detuning+v_contribution+RIN_contribution+infids_decay+efield_fluc_contribution
+    total = infid_TO1+infids_motion+leakage_mj+infids_detuning+v_contribution+RIN_contribution+infids_decay+efield_fluc_contribution
     print('total error:', total)
 
 v_1photon = np.array(v_1photon)
 RIN_1photon = np.array(RIN_1photon)
 infids_motion_blockade1 = np.array(infids_motion_blockade1)
 infids_motion_rabi1 = np.array(infids_motion_rabi1)
+infids_motion_joint1 = np.array(infids_motion_joint1)
 E_1photon = np.array(E_1photon)
 B_1photon = np.array(B_1photon)
 doppler_1photon = np.array(doppler_1photon)
+detuning_1photon = np.array(detuning_1photon)
 decay_1photon = np.array(decay_1photon)
 leakage1 = np.array(leakage1)
 TO_1 = np.array(TO_1)
@@ -363,33 +433,40 @@ efield_fluc_1photon = np.array(efield_fluc_1photon)
 # TO_1 is the intrinsic finite-blockade error; it is the baseline subtracted from every other
 # channel, so it must be added back here. Scattering is not modelled and is excluded.
 # efield_fluc_1photon is 0 when efield_fluc_on is False, so it is safe to always include here.
-sum_1photon = TO_1+v_1photon+ RIN_1photon+infids_motion_blockade1+infids_motion_rabi1+decay_1photon+leakage1+E_1photon+B_1photon+doppler_1photon+efield_fluc_1photon
+sum_1photon = (TO_1 + v_1photon + RIN_1photon + infids_motion_joint1 + decay_1photon
+               + leakage1 + detuning_1photon + efield_fluc_1photon)
 print('min infid:', min(sum_1photon), '(scattering not included)')
 
-fig, ax = plt.subplots(figsize=(7,5))
-ax.plot(f_Rabis, v_1photon, c="#4e63ff", linewidth=2, label="$v$")
-ax.plot(f_Rabis, RIN_1photon, c="#ff4da6", linewidth=2, label="RIN")
-# ax.plot(f_Rabis,E_1photon, c="#ff4da6", linewidth=2)
-ax.plot(f_Rabis, infids_motion_blockade1, c="#2ecc71", linewidth=2, label="$\delta V$")
-ax.plot(f_Rabis, infids_motion_rabi1, linewidth=2, label='$\delta \Omega$')
-ax.plot(f_Rabis, decay_1photon, c="#7f8c8d", linewidth=2, label='$\gamma$')
-ax.plot(f_Rabis, TO_1, c="#b06ae2", linewidth=2, label='TO')
-ax.plot(f_Rabis, sum_1photon, c="k", linewidth=4, label='$\Sigma$')
-# ax.plot(f_Rabis, scattering1, c='blue', linewidth=2)
-ax.plot(f_Rabis, leakage1, linewidth=2, label='leakage')
-ax.plot(f_Rabis, E_1photon, linewidth=2, label='E')
-ax.plot(f_Rabis, efield_fluc_1photon, linewidth=2, linestyle='--', label='E-fluc')
-ax.plot(f_Rabis, B_1photon, linewidth=2, label='B')
-ax.plot(f_Rabis, doppler_1photon, linewidth=2, label='doppler')
-ax.axhline(1e-3, c='k', linestyle=":")
-ax.set_ylabel("Infidelity", fontsize=14)
-ax.set_xlabel("$\Omega/ 2\pi$ [MHz] ", fontsize=14)
-ax.tick_params(labelsize=12)
-ax.set_yscale('log')
-ax.set_title('$1 \gamma$ gate', fontsize=16)
-ax.set_ylim([1e-9, 1e-3])
-ax.legend(fontsize=14)
-fig.savefig(os.path.join(result, 'Error_vs_rabi.pdf'), bbox_inches='tight')
+fig, (ax, bars) = plt.subplots(1, 2, figsize=(12, 4.8), layout="constrained",
+                              gridspec_kw={"width_ratios": [1.25, 1]})
+components = {
+    "Nominal gate": TO_1, "Frequency noise": v_1photon,
+    "Intensity noise": RIN_1photon, "Static detuning": detuning_1photon,
+    "Position noise (joint)": infids_motion_joint1, "Decay": decay_1photon,
+    "Unwanted-state coupling": leakage1,
+}
+if efield_fluc_on:
+    components["Fast electric field"] = efield_fluc_1photon
+colors = plt.get_cmap("tab10").colors
+best = int(np.argmin(sum_1photon))
+for (label, values), color in zip(components.items(), colors):
+    ax.plot(f_Rabis, np.where(values > 0, values, np.nan), label=label, color=color, lw=1.5)
+ax.plot(f_Rabis, sum_1photon, label="Modeled total", color="black", lw=2.5)
+ax.scatter(f_Rabis[best], sum_1photon[best], color="black", s=28, zorder=5)
+ax.axhline(1e-3, color="0.5", ls=":", lw=1)
+ax.set(xlabel=r"Rabi frequency $\Omega/2\pi$ (MHz)", ylabel="Average gate infidelity", yscale="log")
+ax.grid(alpha=.18, which="both")
+ax.legend(fontsize=8, loc="best", frameon=False)
+labels = list(components)+["Modeled total"]
+values = [float(v[best]) for v in components.values()]+[float(sum_1photon[best])]
+bars.barh(labels[::-1], values[::-1], color=[*colors[:len(components)], "black"][::-1])
+bars.set(xscale="log", xlabel="Infidelity contribution",
+         title=f"Best sampled point: {f_Rabis[best]:g} MHz")
+bars.grid(axis="x", alpha=.18, which="both")
+fig.suptitle(f"Cs {n}p3/2 | separation {atom_d:g} um | assumed leakage detuning {HF_split/(2*np.pi*1000):g} GHz", fontsize=12)
+fig.savefig(os.path.join(result, "n60_gate_budget.pdf"), bbox_inches="tight")
+fig.savefig(os.path.join(result, "n60_gate_budget.png"), dpi=180, bbox_inches="tight")
+plt.close(fig)
 
 
 # -----------------------------
@@ -443,6 +520,21 @@ config = dict(
     # RIN_background_csv_path=intensity_range,#str(RIN_background_csv_path),
     # intensity_DC_V=float(intensity_DC_V),
     RIN_strength=rin_strength,
+    RIN_strength_convention="fractional intensity variance",
+    frequency_noise_PSD_Hz2_per_Hz=f_hz_hz2,
+    frequency_noise_bandwidth_Hz=f_range,
+    random_seed=args.seed,
+    fidelity_metric="full two-qubit Haar, unconditioned on survival",
+    phase_correction="fixed to the nominal no-loss gate at each Rabi frequency",
+    phase_convention="upper off-diagonal exp(+i*phase)",
+    time_grid="endpoint phase nodes, midpoint Hamiltonians, N-1 intervals",
+    response_quadrature="tensor-product trapezoid rule",
+    motion_total="joint Rabi and blockade fluctuations",
+    static_detuning_model=("shared Gaussian electric and magnetic fields, mean-compensated "
+                           "quadratic Stark shift, and independent Doppler shifts"),
+    detuning_total="joint propagation with isolated efield, bfield, and doppler diagnostics",
+    decay_model="non-Hermitian population loss along the optimized pulse",
+    reused_atomic_config=atomic_config_provenance,
     f_Rabi_scan_MHz=dict(start=float(f_Rabis[0]), stop=float(f_Rabis[-1]), num=int(len(f_Rabis))),
     derived=dict(
         blockade_mrad=float(blockade_mrad),
@@ -461,7 +553,9 @@ raw_fig2 = dict(
         efield_fluc=_to_jsonable(efield_fluc_1photon),
         bfield=_to_jsonable(B_1photon),
         doppler=_to_jsonable(doppler_1photon),
+        detuning=_to_jsonable(detuning_1photon),
         rabi=_to_jsonable(infids_motion_rabi1),
+        motion_joint=_to_jsonable(infids_motion_joint1),
         decay=_to_jsonable(decay_1photon),
         leakage=_to_jsonable(np.array(leakage1)),
         TO=_to_jsonable(TO_1),
@@ -476,6 +570,14 @@ out = dict(
     ),
     config={k: _to_jsonable(v) for k, v in config.items()},
     raw_fig2=raw_fig2,
+    pulse_records=pulse_records,
+    monte_carlo_statistics=mc_statistics,
+    total_channels=["TO", "vnoise", "RIN", "motion_joint", "decay", "leakage", "detuning", "efield_fluc"],
+    limitations=["Quasi-static field noise assumes one shared electric-field component and a linearized magnetic shift",
+                 "Scalar blockade and a single effective leakage level; no full microwave-dressed pair calculation",
+                 "Photoionization and trap release not modeled; weak-channel sum, not a combined-noise simulation"],
+    source_sha256={name: hashlib.sha256((Path(__file__).resolve().parent / name).read_bytes()).hexdigest()
+                   for name in ["budget_1photon_scan.py", "budget_monte_carlo.py", "linear_response.py", "gate_propagation.py"]},
 )
 
 out_json = os.path.join(result,f"scan_1photon_n{int(n)}_config_and_raw.json")

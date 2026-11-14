@@ -40,7 +40,14 @@ sample, but it is batched here rather than looped).
 from budget_monte_carlo import *
 import phase_noise
 from linear_response import build_Oseq, response_G13, isometry_haar_full
+try:
+    from linear_response import response_G13_spectrum   # fast kernel-reuse spectral response
+except ImportError:                                     # older linear_response.py (e.g. a stale cluster copy)
+    def response_G13_spectrum(Oseq, S, omegas, dt):     # fallback: loop the single-omega response (slow)
+        import numpy as _np
+        return _np.array([response_G13(Oseq, S, float(w), dt) for w in _np.atleast_1d(omegas)])
 from budget_1photon_optimize import batch_infidelity_9
+from gate_propagation import centered_quadratic_stark_shift
 import numpy as np
 import matplotlib.pyplot as plt
 from arc import *
@@ -69,6 +76,31 @@ os.makedirs(result,exist_ok=True)
 #### config #######
 atom_name = 'Cs'
 arg = eval('['+sys.argv[1]+']')
+# Gate model (2nd CLI arg, optional) controls ONLY how the pulse is OPTIMIZED:
+#   "leak"   (default) optimizes against the 9-level LeakageHamiltonian (leak-aware CRAB).
+#   "noleak"           optimizes against the plain 4-level Hamiltonian (LEAK_SCALE=0) -- the
+#                      realistic design that ignores the mj=1/2 level.
+# The gate is then ALWAYS EVALUATED in the full 9-level system (EVAL_LEAK_SCALE=1): base fidelity,
+# leak_population, decay, motion and detuning all see the leak.  So "noleak" = "simulate running
+# the Hamiltonian-designed gate, quantify the leakage it actually suffers with the Leakage
+# Hamiltonian" -- it is NOT leak-free (leak_population > 0).
+GATE_MODEL = (sys.argv[2].strip().lower() if len(sys.argv) > 2 else "leak")
+assert GATE_MODEL in ("leak", "noleak"), f"gate_model must be 'leak' or 'noleak', got {GATE_MODEL!r}"
+LEAK_SCALE = 0.0 if GATE_MODEL == "noleak" else 1.0   # OPTIMIZATION only (H_gen1 / phase design)
+EVAL_LEAK_SCALE = 1.0                                  # EVALUATION always 9-level (real leaky gate)
+
+# Measured laser noise: use the fitted/processed PSDs in measured_psd.npz for the frequency-noise
+# (v) and intensity-noise (RIN) channels instead of the flat f_hz_hz2 / rin_strength.  Each then
+# becomes a spectral integral of the measured PSD against the gate's G13 frequency response.
+#   fdv/Sdv319: 319 nm frequency-noise PSD [Hz^2/Hz] (638 nm self-het white_Si fit x4 for SHG)
+#   frin/Srin : fractional intensity-noise PSD [1/Hz] (319 nm trace, bg-subtracted, 0.5% RMS)
+MEASURED_NOISE = os.environ.get("BUDGET_MEASURED_NOISE", "1").strip().lower() not in ("0", "false", "no", "off")
+if MEASURED_NOISE and os.path.exists('measured_psd.npz'):
+    _mp = np.load('measured_psd.npz')
+    _fdv, _Sdv319, _frin, _Srin = _mp['fdv'], _mp['Sdv319'], _mp['frin'], _mp['Srin']
+    _trapz = getattr(np, "trapezoid", getattr(np, "trapz", None))   # numpy>=2 renamed trapz
+else:
+    MEASURED_NOISE = False
 l = 1
 j = 3/2
 mj = 3/2
@@ -85,7 +117,7 @@ lambda_rydberg = 0.319 #um
 # Set to None for the undressed (no-microwave) limit, i.e. bare Zeeman splitting only.
 # NOTE with this script that limit is meaningful: the gate is designed in the 9-level model,
 # so it does not fall apart the way the 4-level scan does when the splitting approaches Omega.
-HF_split = 2000*np.pi*2 # rad/us
+HF_split = 466*2*np.pi # rad/us (466 MHz)
 # HF_split = None
 
 alpha_dc = 700 #MHz (V/cm)^-2
@@ -100,9 +132,9 @@ edc_zero = 0 #V/m
 bdc_fluc = 1e-3 #G
 
 num_samples =10000
-rin_strength = 1e-4
+rin_strength = float(os.environ.get("BUDGET_RIN_STRENGTH", 2.5e-5))   # <(dI/I)^2>; (0.005)^2 = 0.5% RMS (flat-noise model)
 
-f_hz_hz2 = 220
+f_hz_hz2 = float(os.environ.get("BUDGET_F_HZ_HZ2", 220))   # flat frequency-noise PSD [Hz^2/Hz] (flat-noise model)
 f_range = 1e5 # Hz
 
 efield_fluc_on = False   # add a FLUCTUATING (broadband, no-DC-bias) E-field channel?
@@ -114,14 +146,39 @@ efield_range   = 2e6    # Hz, bandwidth of the E-field noise; quadratic Stark ->
 ### parameters ####
 n =  int(arg[0])
 atom_d = arg[1] #um
+# --- optional extra CLI args: "n, d, N_cosines, HF_MHz, num_samples, pulse_time" ---
+# N_cosines: 1 (default), 2/3/.. phase-profile cosines.  HF_MHz: leak splitting override
+# (0 -> None = bare mj Zeeman).  pulse_time: dimensionless Omega*T_gate (default 7.65).
+# Results go to a tagged dir so runs do not clobber.
+N_COSINES = int(arg[2]) if len(arg) > 2 else 1
+if len(arg) > 3:
+    HF_split = None if arg[3] == 0 else arg[3] * 2 * np.pi
+if len(arg) > 4:
+    num_samples = int(arg[4])
+if len(arg) > 5:
+    pulse_time = arg[5]
+# Single-Omega (cluster) mode: arg[6] = one f_Rabi [MHz].  The scan then does just that point
+# and writes a compact per-point JSON (point_O<f>.json) instead of the full sweep + PDF.
+_single_f_rabi = float(arg[6]) if len(arg) > 6 else None
+if len(arg) > 2:
+    _hftag = 'none' if (len(arg) > 3 and arg[3] == 0) else (str(int(arg[3])) if len(arg) > 3 else 'cfg')
+    result = f'result_cos{N_COSINES}_hf{_hftag}_d{atom_d:g}_T{pulse_time:g}'
+    if GATE_MODEL == "noleak":
+        result += '_noleak'
+    os.makedirs(result, exist_ok=True)
 Omega_Rabi= 10*2*np.pi  #MHz
 Bz = 10 #G
 w0_rydberg = 7.5 #um
 trap_depth = 1000 #uK
+# --- optional per-run env overrides (unset -> the defaults above; running jobs are unaffected) ---
+T_atom     = float(os.environ.get("BUDGET_T_ATOM_UK",    T_atom))      # atom temperature [uK]
+trap_depth = float(os.environ.get("BUDGET_TRAP_DEPTH_UK", trap_depth)) # trap depth [uK]
+edc_fluc   = float(os.environ.get("BUDGET_EDC_FLUC_VCM",  edc_fluc))   # quasi-static E-field RMS [V/cm]
 ### parameters ####
 
 
-f_Rabis = np.linspace(2, 40, 20)
+f_Rabis = (np.array([_single_f_rabi]) if _single_f_rabi is not None
+           else np.linspace(2, 40, 20))
 # f_Rabis = np.array([1.5])
 
 
@@ -131,11 +188,42 @@ elif atom_name == "Cs":
     atom = Caesium()
 blockade_mrad = find_blockade_Mrad(atom_name, n, atom_d)
 print('Blockade:', blockade_mrad/2/np.pi , 'MHz')
+
+# --- mj-pair blockades for the 9-level leakage model, from the uploaded dictionary
+#     blockade_12_32.pkl. Structure: {f'n{n}': {(m1,m2): {theta_deg: {'r':um, 'B':GHz, ...}}}}.
+#     B(3/2,1/2) -> blockade_31 (states |gate,leak>), B(1/2,1/2) -> blockade_11 (|leak,leak>).
+#     Same GHz units and theta=0 geometry as find_blockade_Mrad (verified to match the cluster
+#     (3/2,1/2) run to ~0.2%). Falls back to the (3/2,3/2) value outside the file's n40..80.
+import pickle as _pickle
+from pathlib import Path as _Path
+with open(_Path(__file__).resolve().parent / 'blockade_12_32.pkl', 'rb') as _bf:
+    _mj_blockade = _pickle.load(_bf)
+
+def find_blockade_mj_Mrad(nn, d_um, m1, m2, theta=0.0, fallback=None):
+    """Blockade [Mrad/s] for the (m1,m2) mj pair at separation d_um (theta in deg)."""
+    rec = _mj_blockade.get(f'n{int(nn)}', {}).get((m1, m2), {}).get(theta)
+    if rec is None:
+        if fallback is not None:
+            print(f'[warn] blockade_12_32.pkl has no n={int(nn)} mj=({m1},{m2}); using (3/2,3/2) fallback')
+            return fallback
+        raise KeyError(f'blockade_12_32.pkl missing n={int(nn)} mj=({m1},{m2}) theta={theta}'
+                       f'; available n = {sorted(int(k[1:]) for k in _mj_blockade)}')
+    return np.interp(d_um, np.asarray(rec['r']), np.asarray(rec['B'])) * 1e3 * 2 * np.pi  # GHz -> Mrad/s
+
+blockade_31_mrad = find_blockade_mj_Mrad(n, atom_d, 0.5, 1.5, fallback=blockade_mrad)
+blockade_11_mrad = find_blockade_mj_Mrad(n, atom_d, 0.5, 0.5, fallback=blockade_mrad)
+print(f'  mj-pair blockades: (3/2,1/2)={blockade_31_mrad/2/np.pi:.2f} MHz '
+      f'({blockade_31_mrad/blockade_mrad:.3f} x B33), '
+      f'(1/2,1/2)={blockade_11_mrad/2/np.pi:.2f} MHz ({blockade_11_mrad/blockade_mrad:.3f} x B33)')
 R_lifetime = atom.getStateLifetime(n=n,l=l,j=j,temperature=300, includeLevelsUpTo=n+20,s=0.5)*1e6
 m_atom = atom.mass
 if HF_split is None:
-    HF_split = (atom.getZeemanEnergyShift(l=1, j=3/2, mj=3/2, magneticFieldBz=Bz/10000)-
-                atom.getZeemanEnergyShift(l=1, j=3/2, mj=1/2, magneticFieldBz=Bz/10000))/hbar/1e6
+    # The leak (mj=1/2) sits BELOW the gate/target (mj=3/2) for g_j>0, so its detuning relative
+    # to the gate is E(1/2) - E(3/2) < 0 (shifted DOWN). The Hamiltonian places the leak at
+    # Delta1 + mj12_split, so mj12_split must be NEGATIVE here; the old order gave +gap (leak
+    # above the target), the wrong side of resonance.
+    HF_split = (atom.getZeemanEnergyShift(l=1, j=3/2, mj=1/2, magneticFieldBz=Bz/10000)-
+                atom.getZeemanEnergyShift(l=1, j=3/2, mj=3/2, magneticFieldBz=Bz/10000))/hbar/1e6
 print('mj=1/2 splitting:', HF_split/2/np.pi, 'MHz')
 if alpha_dc is None:
     calc = StarkMap(atom)
@@ -153,12 +241,15 @@ RIN_1photon = []
 E_1photon = []
 B_1photon = []
 doppler_1photon = []
+detuning_1photon = []
 decay_1photon = []
 infids_motion_blockade1 = []
 infids_motion_rabi1 = []
+infids_motion_joint1 = []
 leakage1 = []
 scattering1 = []
 efield_fluc_1photon = []
+pulse_records = []   # per-Omega optimized phase profile (time series) + cosine params
 
 Omega_Rabis = 2 * np.pi * f_Rabis
 sigma_r = sigma_r_um(T_atom, trap_depth, w0_trap)
@@ -181,47 +272,131 @@ rabis1 = np.sqrt(relative_gaussian_beam_intensity(x1, z1, y1-atom_d/2, w0_rydber
 rabis2 = np.sqrt(relative_gaussian_beam_intensity(x2-atom_d, z2, y2+atom_d/2, w0_rydberg, lambda_rydberg))/rabi
 blockades = find_blockade_Mrad(atom_name, n, ds)   # np.interp is vectorised
 
+rng = np.random.default_rng()
+
+# Doppler width (rad/us) for the velocity component along the excitation beam.
+doppler_rms = (2 * np.pi / (lambda_rydberg * 1e-6)
+               * np.sqrt(kb * (T_atom * 1e-6) / m_atom) / 1e6)
+
+# Linearize the gate transition's Zeeman shift about Bz: Rydberg nP3/2 mj=3/2 minus the
+# ground clock state (upper hyperfine, m_F = 0).  Slope in rad/us per Gauss.
+b_step_G = 0.01
+ground_hz, f_ground, mf_ground = atom.breitRabi(
+    atom.groundStateN, 0, 0.5, (Bz + np.array([-b_step_G, b_step_G])) * 1e-4)
+clock_level = (f_ground == atom.I + 0.5) & (mf_ground == 0)
+ground_slope = np.diff(ground_hz[:, clock_level], axis=0).item() / (2 * b_step_G)
+rydberg_slope = atom.getZeemanEnergyShift(l=l, j=j, mj=mj, magneticFieldBz=1e-4) / h
+zeeman_slope = (rydberg_slope - ground_slope) * 2 * np.pi / 1e6
+
+
+def _optimize_phase_ncos(H_gen, N, rng, seed_x=None, nstart=4):
+    """Optimize an N-cosine (CRAB) phase profile against H_gen (haar; decay off when H_gen's
+    r_lifetime is set to ~inf, which the scan now does so the objective is the coherent error).
+
+    phi(t) = gamma*t + sum_{k=1..N} A_k cos(f_k t - o_k).  N=1 reduces to the single cosine.
+    Guesses: the previous Omega's solution (warm start), the canonical 1-cosine, and nstart
+    random restarts -- robust against the local-minimum jaggedness of the single BFGS start.
+    Returns (best_params, phase_array, dt).
+    """
+    pt, res = H_gen.pulse_time, H_gen.resolution
+
+    def to_phase(p):
+        # Same CRAB profile as phase_four_cosine_generate (linspace(0,pt,res) grid,
+        # phi = gamma*t + sum_k A_k cos(t f_k - o_k)) but for ARBITRARY N -- the 4-cosine
+        # helper silently caps N at 4 (IndexError for N>=5).  Identical math -> bit-compatible
+        # with the old N<=4 path.
+        times = np.linspace(0, pt, res)
+        dt = times[1] - times[0]
+        ph = p[0] * times
+        for k in range(N):
+            ph = ph + p[1 + 3 * k] * np.cos(times * p[2 + 3 * k] - p[3 + 3 * k])
+        return ph, dt
+
+    def objective(p):
+        ph, dt = to_phase(p)
+        return 1.0 - H_gen.return_fidel(phases=ph, dt=dt)[0]
+
+    guesses = []
+    if seed_x is not None and len(seed_x) == 1 + 3 * N:
+        guesses.append(np.asarray(seed_x, float))
+    guesses.append(np.array(([0.0, 2 * np.pi * 0.1122, 1.0431, -0.7318]
+                             + [0.0, 1.0, 0.0] * (N - 1))[:1 + 3 * N]))
+    for _ in range(nstart):
+        g = [rng.uniform(-0.15, 0.15)]
+        for _ in range(N):
+            g += [rng.uniform(-1.2, 1.2), rng.uniform(0.4, 2.5), rng.uniform(-np.pi, np.pi)]
+        guesses.append(np.array(g))
+    best = None
+    for g in guesses:
+        r = opt.minimize(objective, g, method="BFGS")
+        if best is None or r.fun < best.fun:
+            best = r
+    ph, dt = to_phase(best.x)
+    return best.x, ph, dt
+
+
+rng_opt = np.random.default_rng(12345)   # deterministic phase-optimizer restarts
+_prev_phase_x = None
+
 for Omega_Rabi in Omega_Rabis:
     print('Omega:', Omega_Rabi / 2 / np.pi)
-    # --- pulse phases optimized against the 9-LEVEL Hamiltonian (with decay, as in the scan)
+    # --- pulse phases optimized against the 9-LEVEL Hamiltonian, DECAY OFF (r_lifetime=10e9):
+    # the profile minimizes the COHERENT gate error only.  Rydberg decay is a fixed ~gamma*t
+    # loss the pulse cannot shape, so leaving it out of the objective (a) gives the cleanest
+    # coherent pulse and (b) makes the optimization objective match the decay-off baseline
+    # (H_gen_9) the gate is actually scored against; decay is added back as its own channel.
     H_gen1 = LeakageHamiltonians(Omega_Rabi1=Omega_Rabi, blockade_inf=False,
-                                 blockade=blockade_mrad, r_lifetime=R_lifetime,
-                                 r_lifetime2=R_lifetime, Delta1=0, Stark1=0, Stark2=0,
+                                 leak_scale=LEAK_SCALE, fidelity_metric="haar",
+                                 blockade=blockade_mrad, blockade_31=blockade_31_mrad,
+                                 blockade_11=blockade_11_mrad, r_lifetime=10e9,
+                                 r_lifetime2=10e9, Delta1=0, Stark1=0, Stark2=0,
                                  resolution=resolution, pulse_time=pulse_time,
                                  mj12_split=HF_split)
-    PhaseGuess = [2 * np.pi * 0.1122, 1.0431, -0.7318, 0]
-    opt_out = opt.minimize(fun=fid_optimize, x0=PhaseGuess, args=(H_gen1))
-    phase_params1 = opt_out.x
+    phase_params1, phase, dt = _optimize_phase_ncos(H_gen1, N_COSINES, rng_opt,
+                                                    seed_x=_prev_phase_x)
+    _prev_phase_x = phase_params1
 
-    # --- the same pulse in the 4-level model: the intrinsic finite-blockade error
-    H_gen_4 = Hamiltonians(Omega_Rabi1=Omega_Rabi, blockade_inf=False, blockade=blockade_mrad,
-                           r_lifetime=1e10, Delta1=0, Stark1=0, Stark2=0,
-                           resolution=resolution, r_lifetime2=1e10, pulse_time=pulse_time)
-    time, phase, dt = phase_cosine_generate(*phase_params1, H_gen_4.pulse_time,
-                                            H_gen_4.resolution)
-    fid1, global_phi = H_gen_4.return_fidel(phases=phase, dt=dt)
-    infid_TO1 = 1 - fid1
-    TO_1.append(infid_TO1)
-
-    # --- and in the 9-level model: the baseline every other channel is measured against
+    # --- 9-level nominal gate: the baseline every other channel is measured against
     H_gen_9 = LeakageHamiltonians(Omega_Rabi1=Omega_Rabi, blockade_inf=False,
-                                  blockade=blockade_mrad, r_lifetime=10e9, r_lifetime2=10e9,
+                                  leak_scale=EVAL_LEAK_SCALE, fidelity_metric="haar",
+                                  blockade=blockade_mrad, blockade_31=blockade_31_mrad,
+                                  blockade_11=blockade_11_mrad, r_lifetime=10e9, r_lifetime2=10e9,
                                   Delta1=0, Stark1=0, Stark2=0, resolution=resolution,
                                   pulse_time=pulse_time, mj12_split=HF_split)
     fid_with_leak, global_phi = H_gen_9.return_fidel(phases=phase, dt=dt)
     infid_base9 = 1 - fid_with_leak
-    leakage_mj = infid_base9 - infid_TO1
+    nominal_phase_9 = global_phi   # fixed calibration for every 9-level noise channel below
+    # Leakage = physical population left in the mj=1/2 (r') states at the end of the gate (>= 0).
+    # The old definition, infid_base9 - infid_4level, went NEGATIVE in the strong-mixing regime
+    # because the 9-level-optimized pulse makes the 4-level baseline worse; the leaked population
+    # does not.  TO is then the coherent finite-blockade error (what stays in the computational +
+    # gate-Rydberg manifold), and TO + leakage = infid_base9 is preserved so the total is unchanged.
+    leakage_mj = H_gen_9.leak_population(phases=phase, dt=dt)
+    infid_TO1 = infid_base9 - leakage_mj
+    TO_1.append(infid_TO1)
     leakage1.append(leakage_mj)
 
     o_f = build_Oseq(phases=phase, dt=dt, B=blockade_mrad/Omega_Rabi, is_intensity=False)
     o_I = build_Oseq(phases=phase, dt=dt, B=blockade_mrad/Omega_Rabi, is_intensity=True)
 
-    Ii = response_G13(o_I, S_haar, 0, dt=dt)
-    RIN_contribution = Ii * rin_strength
+    if MEASURED_NOISE:
+        # intensity noise: integral of the measured fractional RIN PSD [1/Hz] against I(w).
+        omg_r = 2 * np.pi * _frin / 1e6 / Omega_Rabi
+        I_r = response_G13_spectrum(o_I, S_haar, omg_r, dt=dt)
+        RIN_contribution = float(_trapz(I_r * _Srin, _frin))
+    else:
+        Ii = response_G13(o_I, S_haar, 0, dt=dt)
+        RIN_contribution = Ii * rin_strength     # flat: I(0) * <(dI/I)^2>
     RIN_1photon.append(RIN_contribution)
 
-    If_1 = response_G13(o_f, S_haar, 0, dt=dt) / Omega_Rabi ** 2
-    v_contribution = If_1 * f_hz_hz2 * f_range / 1e6 / 1e6
+    if MEASURED_NOISE:
+        # laser frequency noise = detuning noise: integral of S_dv [Hz^2/Hz, 319 nm] against I(w)/Omega^2
+        omg_v = 2 * np.pi * _fdv / 1e6 / Omega_Rabi
+        I_v = response_G13_spectrum(o_f, S_haar, omg_v, dt=dt) / Omega_Rabi ** 2
+        v_contribution = float(_trapz(I_v * _Sdv319, _fdv)) / 1e6 / 1e6
+    else:
+        If_1 = response_G13(o_f, S_haar, 0, dt=dt) / Omega_Rabi ** 2
+        v_contribution = If_1 * f_hz_hz2 * f_range / 1e6 / 1e6   # flat: I(0) * 220 Hz^2/Hz * bandwidth
     v_1photon.append(v_contribution)
 
     # Fluctuating BROADBAND E-field, NO DC bias -> quadratic Stark: delta(t) = 1/2 alpha E(t)^2.
@@ -240,46 +415,74 @@ for Omega_Rabi in Omega_Rabis:
         efield_fluc_contribution = 0.0
     efield_fluc_1photon.append(efield_fluc_contribution)
 
-    infids_decay = (2.95 / (Omega_Rabi)) / R_lifetime
+    # Rydberg decay: propagate the nominal pulse with finite lifetime (9-level) and take the
+    # fidelity drop from the decay-free baseline, calibrated against the same nominal phase.
+    H_decay_9 = LeakageHamiltonians(Omega_Rabi1=Omega_Rabi, fidelity_metric="haar",
+                                    leak_scale=EVAL_LEAK_SCALE,
+                                    blockade_inf=False, blockade=blockade_mrad,
+                                    blockade_31=blockade_31_mrad, blockade_11=blockade_11_mrad,
+                                    r_lifetime=R_lifetime, r_lifetime2=R_lifetime,
+                                    Delta1=0, Stark1=0, Stark2=0, resolution=resolution,
+                                    pulse_time=pulse_time, mj12_split=HF_split)
+    decay_fid9, _ = H_decay_9.return_fidel(phases=phase, dt=dt, phase_corrections=nominal_phase_9)
+    infids_decay = fid_with_leak - decay_fid9
     decay_1photon.append(infids_decay)
 
-    # k_eff = 2*pi/lambda of the Rydberg beam (single 319 nm photon), in rad/s
-    doppler_shift = 2 * np.pi / (lambda_rydberg * 1e-6) * np.sqrt(kb * (T_atom * 1e-6) / m_atom)
-    delta_edc = abs(-1 / 2 * alpha_dc * 1e6 * ((edc_zero + edc_fluc) ** 2 - edc_zero ** 2)) * 2 * np.pi
-    delta_bdc = atom.getZeemanEnergyShift(l=1, j=3 / 2, mj=3 / 2, magneticFieldBz=bdc_fluc / 10000) / hbar
-    total_shift = np.sqrt(delta_bdc ** 2 + delta_edc ** 2 + doppler_shift ** 2)
-    detunings = total_shift / 1e6
+    # --- quasi-static detuning, 9-level, each noise source sampled independently.
+    # The E (quadratic Stark) and B (linearized Zeeman) shifts are common to both atoms; the
+    # Doppler shift is per-atom (independent velocities).  Every sample is evaluated against the
+    # fixed nominal phase, so the mean is a clean fidelity drop from the 9-level baseline.  The
+    # leak level's detuning is Delta + mj12_split, handled inside batch_infidelity_9.
+    electric_shift = centered_quadratic_stark_shift(
+        rng.normal(0, edc_fluc, num_samples), edc_zero, edc_fluc, alpha_dc)
+    magnetic_shift = zeeman_slope * rng.normal(0, bdc_fluc, num_samples)
+    doppler1, doppler2 = rng.normal(0, doppler_rms, size=(2, num_samples))
+    common_shift = electric_shift + magnetic_shift
+    detuning_cases = {
+        "efield": (electric_shift, None),
+        "bfield": (magnetic_shift, None),
+        "doppler": (doppler1, doppler2),
+        "joint": (common_shift + doppler1, common_shift + doppler2),
+    }
+    detuning_drop = {
+        name: batch_infidelity_9(phase, dt, Omega_Rabi, blockade_mrad, s1, 1.0, 1.0,
+                                 HF_split, 10e9, 10e9, blockade_31=blockade_31_mrad,
+                                 blockade_11=blockade_11_mrad, metric="haar",
+                                 delta2=s2, phase_corrections=nominal_phase_9,
+                                 leak_scale=EVAL_LEAK_SCALE) - infid_base9
+        for name, (s1, s2) in detuning_cases.items()
+    }
+    infids_detuning = detuning_drop["joint"].mean()
+    infids_detiuning_std = detuning_drop["joint"].std(ddof=1)
+    detuning_1photon.append(infids_detuning)
+    E_1photon.append(detuning_drop["efield"].mean())
+    B_1photon.append(detuning_drop["bfield"].mean())
+    doppler_1photon.append(detuning_drop["doppler"].mean())
 
-    # --- quasi-static detuning, 9-level.  Note the leak level's detuning is Delta1 + mj12_split,
-    # which LeakageHamiltonians.H01 only got right after the fix; at Delta1 = 0 it never showed.
-    d_samples = np.random.default_rng().normal(0.0, detunings, size=num_samples)
-    infids_s = batch_infidelity_9(phase, dt, Omega_Rabi, blockade_mrad, d_samples, 1.0, 1.0,
-                                  HF_split, 10e9, 10e9)
-    infids_detuning = np.mean(infids_s) - infid_base9
-    infids_detiuning_std = infids_s.std(ddof=1)
-
-    infids_bdc = delta_bdc ** 2 / total_shift ** 2 * infids_detuning
-    infids_edc = delta_edc ** 2 / total_shift ** 2 * infids_detuning
-    infids_doppler = doppler_shift ** 2 / total_shift ** 2 * infids_detuning
-    E_1photon.append(infids_edc)
-    B_1photon.append(infids_bdc)
-    doppler_1photon.append(infids_doppler)
-
-    # --- motion, 9-level: blockade spread and Rabi inhomogeneity
-    infids_blockade = batch_infidelity_9(phase, dt, Omega_Rabi, blockades, 0.0, 1.0, 1.0,
-                                         HF_split, 10e9, 10e9)
-    infids_rabi = batch_infidelity_9(phase, dt, Omega_Rabi, blockade_mrad, 0.0, rabis1, rabis2,
-                                     HF_split, 10e9, 10e9)
-    infids_motion_blockade = np.mean(infids_blockade) - infid_base9
-    infids_motion_rabi = np.mean(infids_rabi) - infid_base9
+    # --- motion, 9-level.  The same position sample sets both the blockade (dV) and the Rabi
+    # scalings (dOmega), so the TOTAL uses the joint channel; dV and dOmega are reported
+    # separately only for the breakdown.  Fixed nominal-phase calibration throughout.
+    def _motion(bl, r1, r2):
+        return batch_infidelity_9(phase, dt, Omega_Rabi, bl, 0.0, r1, r2, HF_split, 10e9, 10e9,
+                                  blockade_31=blockade_31_mrad, blockade_11=blockade_11_mrad,
+                                  metric="haar", phase_corrections=nominal_phase_9,
+                                  leak_scale=EVAL_LEAK_SCALE)
+    infids_motion = np.mean(_motion(blockades, rabis1, rabis2)) - infid_base9
+    infids_motion_blockade = np.mean(_motion(blockades, 1.0, 1.0)) - infid_base9
+    infids_motion_rabi = np.mean(_motion(blockade_mrad, rabis1, rabis2)) - infid_base9
+    infids_motion_joint1.append(infids_motion)
     infids_motion_blockade1.append(infids_motion_blockade)
     infids_motion_rabi1.append(infids_motion_rabi)
 
     # Off-resonant / photoionization scattering is NOT modelled; placeholder, not a bound.
     scattering1.append(np.nan)
-    total = (infid_TO1 + leakage_mj + infids_motion_blockade + infids_motion_rabi
+    total = (infid_TO1 + leakage_mj + infids_motion
              + infids_detuning + v_contribution + RIN_contribution + infids_decay
              + efield_fluc_contribution)
+    pulse_records.append(dict(omega_MHz=float(Omega_Rabi / 2 / np.pi),
+                              cosine_params=[float(p) for p in phase_params1],
+                              total=float(total),
+                              phases_rad=[float(p) for p in phase]))
     print('  gate error (9-level):', infid_base9, ' of which leakage:', leakage_mj)
     print('  total error:', total)
 
@@ -287,19 +490,38 @@ v_1photon = np.array(v_1photon)
 RIN_1photon = np.array(RIN_1photon)
 infids_motion_blockade1 = np.array(infids_motion_blockade1)
 infids_motion_rabi1 = np.array(infids_motion_rabi1)
+infids_motion_joint1 = np.array(infids_motion_joint1)
 E_1photon = np.array(E_1photon)
 B_1photon = np.array(B_1photon)
 doppler_1photon = np.array(doppler_1photon)
+detuning_1photon = np.array(detuning_1photon)
 decay_1photon = np.array(decay_1photon)
 leakage1 = np.array(leakage1)
 TO_1 = np.array(TO_1)
 efield_fluc_1photon = np.array(efield_fluc_1photon)
 
 # TO_1 + leakage1 is the 9-level gate error, the baseline subtracted from every other channel,
-# so both must be added back here.  Scattering is not modelled and is excluded.
-sum_1photon = (TO_1+leakage1+v_1photon+RIN_1photon+infids_motion_blockade1+infids_motion_rabi1
-               +decay_1photon+E_1photon+B_1photon+doppler_1photon+efield_fluc_1photon)
+# so both must be added back here.  The total uses the JOINT motion and JOINT detuning channels
+# (dV/dOmega and E/B/doppler are correlated within each group, so they are sampled together, not
+# summed); the separated channels are kept only for the breakdown.  Scattering is excluded.
+sum_1photon = (TO_1 + leakage1 + v_1photon + RIN_1photon + infids_motion_joint1
+               + decay_1photon + detuning_1photon + efield_fluc_1photon)
 print('min infid:', min(sum_1photon), '(scattering not included)')
+
+# Time-series phase profile of the OPTIMUM operating point (min-total Omega), kept so the pulse
+# shape can be plotted/replayed.  times are dimensionless Omega*t; phases in rad.
+_best = int(np.argmin([r['total'] for r in pulse_records]))
+optimum_pulse = dict(
+    omega_over_2pi_MHz=pulse_records[_best]['omega_MHz'],
+    total=pulse_records[_best]['total'],
+    pulse_time_OmegaT=float(pulse_time),
+    n_cosines=int(N_COSINES),
+    times_OmegaT=[float(t) for t in np.linspace(0, pulse_time, resolution)],
+    phases_rad=pulse_records[_best]['phases_rad'],
+    cosine_params=pulse_records[_best]['cosine_params'],
+)
+print(f'optimum pulse: Omega/2pi={optimum_pulse["omega_over_2pi_MHz"]:.1f}MHz, '
+      f'{resolution}-pt phase profile saved')
 
 fig, ax = plt.subplots(figsize=(7,5))
 ax.plot(f_Rabis, v_1photon, c="#4e63ff", linewidth=2, label="$v$")
@@ -322,7 +544,8 @@ ax.set_yscale('log')
 ax.set_title('$1 \gamma$ gate, 9-level', fontsize=16)
 ax.set_ylim([1e-9, 1e-3])
 ax.legend(fontsize=14)
-fig.savefig(os.path.join(result, 'Error_vs_rabi_leakage.pdf'), bbox_inches='tight')
+if _single_f_rabi is None:
+    fig.savefig(os.path.join(result, 'Error_vs_rabi_leakage.pdf'), bbox_inches='tight')
 
 
 # -----------------------------
@@ -350,7 +573,15 @@ def _to_jsonable(x):
 
 config = dict(
     atom_name=atom_name,
-    model='9-level (LeakageHamiltonians) throughout: pulse optimization, motion and detuning',
+    model=('9-level (LeakageHamiltonians) throughout: pulse optimization, motion and detuning'
+           if GATE_MODEL == 'leak' else
+           '4-level (Hamiltonians, leak decoupled via leak_scale=0): no leakage channel, '
+           'HF_split irrelevant'),
+    gate_model=GATE_MODEL,
+    leak_scale=float(LEAK_SCALE),               # OPTIMIZATION leak scale (0=Hamiltonian design)
+    eval_leak_scale=float(EVAL_LEAK_SCALE),     # EVALUATION leak scale (always 1 -> 9-level gate)
+    measured_noise=bool(MEASURED_NOISE),        # v & RIN = spectral integral of measured_psd.npz (else flat)
+    num_cosines=int(N_COSINES),
     n=int(n), l=l, j=float(j), mj=float(mj),
     atom_d_um=float(atom_d),
     Bz_G=float(Bz),
@@ -391,7 +622,9 @@ raw_fig2 = dict(
         efield_fluc=_to_jsonable(efield_fluc_1photon),
         bfield=_to_jsonable(B_1photon),
         doppler=_to_jsonable(doppler_1photon),
+        detuning=_to_jsonable(detuning_1photon),
         rabi=_to_jsonable(infids_motion_rabi1),
+        motion_joint=_to_jsonable(infids_motion_joint1),
         decay=_to_jsonable(decay_1photon),
         leakage=_to_jsonable(np.array(leakage1)),
         TO=_to_jsonable(TO_1),
@@ -406,9 +639,13 @@ out = dict(
     ),
     config={k: _to_jsonable(v) for k, v in config.items()},
     raw_fig2=raw_fig2,
+    optimum_pulse=optimum_pulse,
+    pulse_params_vs_omega=[dict(omega_MHz=r['omega_MHz'], total=r['total'],
+                                cosine_params=r['cosine_params']) for r in pulse_records],
 )
 
-out_json = os.path.join(result,f"scan_1photon_leakage_n{int(n)}_config_and_raw.json")
+out_json = (os.path.join(result, f"point_O{_single_f_rabi:g}.json") if _single_f_rabi is not None
+            else os.path.join(result, f"scan_1photon_leakage_n{int(n)}_config_and_raw.json"))
 with open(out_json, "w") as f:
     json.dump(out, f, indent=2)
 

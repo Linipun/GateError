@@ -103,7 +103,7 @@ DEFAULT_CONFIG = dict(
     edc_fluc=1e-3,            # V/cm, quasi-static E-field uncertainty
     edc_zero=0.0,             # V/cm bias (the scan comment says V/m, the formula uses V/cm)
     bdc_fluc=1e-3,            # G
-    rin_strength=1e-4,        # integrated relative intensity noise
+    rin_strength=2.5e-5,      # <(dI/I)^2> for 0.5% RMS intensity noise (was 1e-4 = 1%)
     f_hz_hz2=220.0,           # white frequency-noise PSD [Hz^2/Hz]
     f_range=1e5,              # Hz, bandwidth of the frequency noise
     efield_fluc_on=False,     # broadband (no DC bias) E-field channel
@@ -290,10 +290,31 @@ def atom_quantities(atom_name, n, l, j, Bz, alpha_dc_input):
 # samples differ only through scalars (blockade, detuning, Rabi scaling), so all samples are
 # propagated in one stacked expm per time step instead of one Python call per sample.
 # `--self-test` checks it against the reference class to ~1e-13.
-def batch_infidelity(phases, dt, Omega_Rabi, blockade, delta, w1, w2, r_lifetime, r_lifetime2):
-    """Bell-state infidelity for a batch of samples.
+def _returns_to_infidelity(a01, a10, a11, metric="bell"):
+    """Infidelity from the three self-calibrated computational returns (batched).
+
+    a01, a10 are the single-qubit returns with |00> as the phase reference (c00 = 1); a11 is
+    the |11> return. Each is already divided by the per-sample global phase, so a01 = |psi01_0|,
+    a10 = |psi10_0| and a11 = psi11_0 / (gp1 gp2). The CZ target carries the conditional pi on
+    |11>, so c01 = a01, c10 = a10, c11 = -a11.  This mirrors fidelity_from_returns() in
+    gate_propagation.py (self-calibrated branch) term for term:
+      "bell" -> 1 - |1 + c01 + c10 + c11|^2 / 16                 (d^2 = 16, Bell fidelity)
+      "haar" -> 1 - (1 + |c01|^2 + |c10|^2 + |c11|^2 + |tr|^2)/20 (d(d+1) = 20, avg gate)
+    """
+    trace2 = np.abs(1 + a01 + a10 - a11) ** 2
+    if metric == "haar":
+        return 1.0 - (1 + np.abs(a01) ** 2 + np.abs(a10) ** 2 + np.abs(a11) ** 2 + trace2) / 20
+    if metric == "bell":
+        return 1.0 - trace2 / 16
+    raise ValueError("metric must be 'bell' or 'haar'")
+
+
+def batch_infidelity(phases, dt, Omega_Rabi, blockade, delta, w1, w2, r_lifetime, r_lifetime2,
+                     metric="bell"):
+    """Bell/Haar infidelity for a batch of samples.
 
     blockade, delta [rad/us] and w1, w2 [dimensionless Rabi scalings] broadcast to (S,).
+    metric selects the Bell-state ("bell") or average-gate ("haar") fidelity.
     """
     blockade, delta, w1, w2 = np.broadcast_arrays(
         np.asarray(blockade, dtype=float),
@@ -329,7 +350,7 @@ def batch_infidelity(phases, dt, Omega_Rabi, blockade, delta, w1, w2, r_lifetime
     H[:, 2, 2] = D - 1j * g2 / 2
     H[:, 3, 3] = 2 * D + B - 1j * (g1 + g2) / 2
 
-    for phi in phases:
+    for phi in phase_midpoints(phases):
         ph = np.exp(1j * phi)
         O1 = w1 * ph / 2
         O2 = w2 * ph / 2
@@ -364,24 +385,60 @@ def batch_infidelity(phases, dt, Omega_Rabi, blockade, delta, w1, w2, r_lifetime
     a10 = psi10[:, 0] / gp2
     a11 = psi11[:, 0] / (gp1 * gp2)
 
-    fid = np.abs(1 + a01 + a10 - a11) ** 2 / 16
-    return 1.0 - fid
+    return _returns_to_infidelity(a01, a10, a11, metric)
 
 
 def batch_infidelity_9(phases, dt, Omega_Rabi, blockade, delta, w1, w2,
-                       mj12_split, r_lifetime, r_lifetime2):
+                       mj12_split, r_lifetime, r_lifetime2,
+                       blockade_31=None, blockade_11=None, metric="bell",
+                       delta2=None, phase_corrections=None, max_chunk=100_000,
+                       leak_scale=1.0):
     """Vectorised LeakageHamiltonians.asym_return_fidel over a batch of samples.
 
     Basis (as in LeakageHamiltonians.H11):
       0 |11>  1 |r.>  2 |.r>  3 |rr>  4 |r'r>  5 |rr'>  6 |r'.>  7 |.r'>  8 |r'r'>
     Single-atom basis: |1>, r, r'.
+
+    delta is atom 1's Rydberg-energy shift (rad/us); delta2 is atom 2's and defaults to
+    delta (a shift common to both atoms).  phase_corrections=None self-calibrates the
+    global phase per sample, exactly as asym_return_fidel does for a nominal trajectory;
+    passing the saved nominal pair of unit-modulus corrections instead evaluates every
+    sample against that fixed reference -- the convention of static_noise_fidelities and
+    the budget's noise channels.
     """
-    blockade, delta, w1, w2 = np.broadcast_arrays(
-        np.asarray(blockade, float), np.asarray(delta, float),
+    if delta2 is None:
+        delta2 = delta
+    blockade, delta, delta2, w1, w2 = np.broadcast_arrays(
+        np.asarray(blockade, float), np.asarray(delta, float), np.asarray(delta2, float),
         np.asarray(w1, float), np.asarray(w2, float))
     S = blockade.size
+    # Memory guard: a (S,9,9) complex stack is ~1.4 kB/sample, so 1e7 samples would need ~14 GB.
+    # Process the batch in chunks of at most max_chunk and concatenate; the per-sample result
+    # is identical (each sample is independent).  blockade_31/_11 may be scalar or per-sample.
+    if S > max_chunk:
+        bl, d1, d2, ww1, ww2 = (x.ravel() for x in (blockade, delta, delta2, w1, w2))
+        b31a = np.broadcast_to(np.asarray(blockade_31, float), (S,)) if (
+            blockade_31 is not None and np.ndim(blockade_31)) else blockade_31
+        b11a = np.broadcast_to(np.asarray(blockade_11, float), (S,)) if (
+            blockade_11 is not None and np.ndim(blockade_11)) else blockade_11
+        out = np.empty(S, float)
+        for i in range(0, S, max_chunk):
+            sl = slice(i, min(i + max_chunk, S))
+            out[sl] = batch_infidelity_9(
+                phases, dt, Omega_Rabi, bl[sl], d1[sl], ww1[sl], ww2[sl],
+                mj12_split, r_lifetime, r_lifetime2,
+                blockade_31=(b31a[sl] if np.ndim(b31a) else b31a),
+                blockade_11=(b11a[sl] if np.ndim(b11a) else b11a),
+                metric=metric, delta2=d2[sl], phase_corrections=phase_corrections,
+                max_chunk=max_chunk, leak_scale=leak_scale)
+        return out
     B = (blockade / Omega_Rabi).ravel()
+    # mj-pair blockades: (3/2,1/2) on states 4,5; (1/2,1/2) on state 8. Default to the
+    # (3/2,3/2) value B so this matches LeakageHamiltonians.H11's default.
+    B31 = B if blockade_31 is None else (np.asarray(blockade_31, float).ravel() / Omega_Rabi)
+    B11 = B if blockade_11 is None else (np.asarray(blockade_11, float).ravel() / Omega_Rabi)
     D = (delta / Omega_Rabi).ravel()
+    D2 = (delta2 / Omega_Rabi).ravel()
     w1 = w1.ravel(); w2 = w2.ravel()
     mf = mj12_split / Omega_Rabi
     g1 = (1.0 / r_lifetime) / Omega_Rabi
@@ -394,21 +451,22 @@ def batch_infidelity_9(phases, dt, Omega_Rabi, blockade, delta, w1, w2,
     HA = np.zeros((S, 3, 3), complex); HB = np.zeros((S, 3, 3), complex)
     H = np.zeros((S, 9, 9), complex)
     HA[:, 1, 1] = D - 1j * g1 / 2;  HA[:, 2, 2] = D + mf - 1j * g1 / 2
-    HB[:, 1, 1] = D - 1j * g2 / 2;  HB[:, 2, 2] = D + mf - 1j * g2 / 2
+    HB[:, 1, 1] = D2 - 1j * g2 / 2;  HB[:, 2, 2] = D2 + mf - 1j * g2 / 2
     dg = [0, g1, g2, g1 + g2, g1 + g2, g1 + g2, g1, g2, g1 + g2]
     diag = np.zeros((S, 9), complex)
-    diag[:, 1] = D; diag[:, 2] = D; diag[:, 3] = 2 * D + B
-    diag[:, 4] = 2 * D + mf; diag[:, 5] = 2 * D + mf
-    diag[:, 6] = D + mf; diag[:, 7] = D + mf
-    diag[:, 8] = B + 2 * D + 2 * mf
+    # atom 1 carries D, atom 2 carries D2; leak states add mf.
+    diag[:, 1] = D; diag[:, 2] = D2; diag[:, 3] = D + D2 + B
+    diag[:, 4] = D + D2 + mf + B31; diag[:, 5] = D + D2 + mf + B31
+    diag[:, 6] = D + mf; diag[:, 7] = D2 + mf
+    diag[:, 8] = B11 + D + D2 + 2 * mf
     for k in range(9):
         diag[:, k] = diag[:, k] - 1j * dg[k] / 2
 
     r3 = np.sqrt(3.0)
-    for phi in phases:
+    for phi in phase_midpoints(phases):
         e = np.exp(1j * phi) / 2
         O1 = w1 * e; O2 = w2 * e
-        l1 = O1 / r3; l2 = O2 / r3
+        l1 = O1 * leak_scale / r3; l2 = O2 * leak_scale / r3
         O1c, O2c, l1c, l2c = np.conj(O1), np.conj(O2), np.conj(l1), np.conj(l2)
 
         HA[:, 0, 1] = O1;  HA[:, 1, 0] = O1c
@@ -433,12 +491,14 @@ def batch_infidelity_9(phases, dt, Omega_Rabi, blockade, delta, w1, w2,
         psiB = np.einsum('sij,sj->si', scipy.linalg.expm(-1j * HB * dt), psiB)
         psi11 = np.einsum('sij,sj->si', scipy.linalg.expm(-1j * H * dt), psi11)
 
-    gA = psiA[:, 0] / np.abs(psiA[:, 0])
-    gB = psiB[:, 0] / np.abs(psiB[:, 0])
-    a01 = psiA[:, 0] / gA
-    a10 = psiB[:, 0] / gB
-    a11 = psi11[:, 0] / (gA * gB)
-    return 1.0 - np.abs(1 + a01 + a10 - a11) ** 2 / 16
+    a01 = psiA[:, 0]
+    a10 = psiB[:, 0]
+    a11 = psi11[:, 0]
+    if phase_corrections is None:
+        gA = a01 / np.abs(a01)
+        gB = a10 / np.abs(a10)
+        return _returns_to_infidelity(a01 / gA, a10 / gB, a11 / (gA * gB), metric)
+    return 1.0 - fidelity_from_returns(a01, a10, a11, phase_corrections, metric)[0]
 
 
 def self_test(verbose=True):
@@ -487,6 +547,19 @@ def self_test(verbose=True):
         ref9.append(1 - H.asym_return_fidel(phases=phases, dt=dt, omega1_scale=a,
                                             omega2_scale=c_)[0])
     err9 = np.max(np.abs(got9 - np.asarray(ref9)))
+
+    # the same batch/reference agreement must hold for the average-gate (haar) metric
+    got9_h = batch_infidelity_9(phases, dt, Omega, blockades, deltas, w1s, w2s, mj, R1, R2,
+                                metric="haar")
+    ref9_h = []
+    for b, d, a, c_ in zip(blockades, deltas, w1s, w2s):
+        H = LeakageHamiltonians(Omega_Rabi1=Omega, blockade_inf=False, blockade=b,
+                                r_lifetime=R1, r_lifetime2=R2, Delta1=d, Stark1=0, Stark2=0,
+                                resolution=resolution, pulse_time=pulse_time, mj12_split=mj,
+                                fidelity_metric="haar")
+        ref9_h.append(1 - H.asym_return_fidel(phases=phases, dt=dt, omega1_scale=a,
+                                              omega2_scale=c_)[0])
+    err9_haar = np.max(np.abs(got9_h - np.asarray(ref9_h)))
 
     # the 9 states are (atom1, atom2) over |1>, r, r', so with no interaction H11 must be the
     # tensor sum of the single-atom Hamiltonians.  This is what caught the missing Delta1 in
@@ -555,6 +628,7 @@ def self_test(verbose=True):
         print(f"self-test: max |batched - asym_return_fidel| = {err_asym:.3e}")
         print(f"self-test: max |batched - return_fidel|      = {err_sym:.3e}")
         print(f"self-test: max |batched_9 - Leakage asym|    = {err9:.3e}")
+        print(f"self-test: max |batched_9 - Leakage asym| (haar) = {err9_haar:.3e}")
         print(f"self-test: |H11(B=0) - tensor sum| (Delta1=0.3) = {err_tensor:.3e}")
         print(f"self-test: exchange symmetry 4-level / Leakage / FourCosine = "
               f"{err_x4:.3e} / {err_x9:.3e} / {err_xF:.3e}")
@@ -564,6 +638,7 @@ def self_test(verbose=True):
               f"runs at Delta1=0")
     assert err_asym < 1e-11 and err_sym < 1e-11, "batched propagator disagrees with reference"
     assert err9 < 1e-11, "batched 9-level propagator disagrees with LeakageHamiltonians"
+    assert err9_haar < 1e-11, "batched 9-level haar disagrees with LeakageHamiltonians"
     assert err_tensor < 1e-10, "H11 is not the tensor sum of the single-atom Hamiltonians"
     assert max(err_x4, err_x9, err_xF) < 1e-12, "H11 is not symmetric under atom exchange"
     assert err_tensorF < 1e-10, "FourCosine H11 is not the tensor sum at Delta1 = 0"

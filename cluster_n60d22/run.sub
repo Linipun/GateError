@@ -1,0 +1,34 @@
+# HTCondor: Cs n=60, d=2.2 um -- FOUR cases x 20 Rabi = 80 jobs.
+# Full error budget with FLAT ("ideal") laser noise: RIN = 0.5%, frequency noise = 1000 Hz^2/Hz.
+#
+#   EDIT the two /ABSOLUTE/PATH/TO/GateErrorSim strings below, then from the repo root:
+#     python cluster_n60d22/gen_params.py                  # writes cluster_n60d22/params.txt
+#     mkdir -p cluster_n60d22/logs
+#     # PRE-WARM the ARC cache ONCE (so the 80 jobs only READ the DB and do not lock):
+#     python budget_1photon_scan_leakage.py "60, 2.2, 1, 0, 1000, 7.65, 20" noleak
+#     rm -rf result_cos1_hfnone_d2.2_T7.65_noleak/point_O20.json   # discard the pre-warm point
+#     condor_submit cluster_n60d22/run.sub                 # 80 jobs
+#     # ... wait (condor_q) ...
+#     python cluster_n60d22/merge_points.py                # -> noisy_budget_n60d22_flatnoise.json
+
+universe     = vanilla
+executable   = cluster_n60d22/run_point.sh
+# $1 = scan argv string (single-quoted so it is ONE arg); $2 = gate_model.  num_samples = 1e6.
+arguments    = "'60, 2.2, $(N), $(HF), 1000000, $(T), $(FRABI)' $(GM)"
+
+initialdir   = /ABSOLUTE/PATH/TO/GateErrorSim                        # <-- EDIT (repo root)
+# FLAT laser noise via env: measured PSDs OFF, frequency 1000 Hz^2/Hz, RIN 0.5% (2.5e-5).
+environment  = "LEAKAGE_REPO=/ABSOLUTE/PATH/TO/GateErrorSim BUDGET_MEASURED_NOISE=0 BUDGET_F_HZ_HZ2=1000 BUDGET_RIN_STRENGTH=2.5e-5"   # <-- EDIT path
+getenv       = true          # inherit your shell env so python/ARC/numpy are found
+
+request_cpus   = 1
+request_memory = 3 GB        # peak ~1.5-2 GB (100k-sample propagation chunk); 3 GB gives headroom
+request_disk   = 2 GB
+
+output = cluster_n60d22/logs/$(GM)_N$(N)_HF$(HF)_O$(FRABI).out
+error  = cluster_n60d22/logs/$(GM)_N$(N)_HF$(HF)_O$(FRABI).err
+log    = cluster_n60d22/logs/run.log
+
+max_retries = 3              # auto-requeue a job that trips a transient ARC SQLite lock
+
+queue GM, N, HF, T, FRABI from cluster_n60d22/params.txt

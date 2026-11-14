@@ -8,6 +8,7 @@ import os
 import json
 from datetime import datetime
 from pathlib import Path
+from gate_propagation import propagate_phase_modulated, fidelity_from_returns, phase_midpoints
 
 
 h = 6.626e-34
@@ -22,7 +23,7 @@ epi0 = 8.854e-12
 bohr_r = 5.291e-11
 
 
-with open('blockades_symmetric_p.pkl', 'rb') as file:
+with open(Path(__file__).resolve().parent / 'blockades_symmetric_p.pkl', 'rb') as file:
     # Load the object from the file
     blockade_dict = pickle.load(file)
 
@@ -71,11 +72,28 @@ class Hamiltonians:
                  pulse_time,
                  resolution,
                  mj12_split=None,
+                 fidelity_metric="bell",
+                 blockade_31=None,
+                 blockade_11=None,
+                 leak_scale=1.0,
                  ):
         # raw parameters
         self.Omega_Rabi1 = Omega_Rabi1
+        self.fidelity_metric = fidelity_metric
         self.blockade_inf = blockade_inf
         self.blockade = blockade
+        # mj-pair-specific pair interactions for the 9-level leakage model. `blockade` is the
+        # gate-gate (mj 3/2, 3/2) value; these two cover the mixed/leak pairs. Both default to
+        # `blockade` (the mj pairs differ by only ~6%), so existing callers are unchanged; pass
+        # the real values from blockade_asymmetric.py (m1/m2 = the two mj) for the exact model.
+        #   blockade_31 = (mj 3/2, 1/2) pair -> |gate,leak> states 4,5
+        #   blockade_11 = (mj 1/2, 1/2) pair -> |leak,leak>  state 8
+        self.blockade_31 = blockade if blockade_31 is None else blockade_31
+        self.blockade_11 = blockade if blockade_11 is None else blockade_11
+        # Multiplier on the mj=1/2 leak drive (Omega/sqrt(3)). 1.0 = the full leak coupling;
+        # 0.0 decouples the leak states so a LeakageHamiltonians reduces EXACTLY to the 4-level
+        # Hamiltonians in the populated subspace (the gate-model="noleak" switch).
+        self.leak_scale = leak_scale
         self.r_lifetime = r_lifetime
         self.Delta1 = Delta1
         self.resolution = resolution
@@ -156,41 +174,27 @@ class Hamiltonians:
         return (1 / 16) * np.abs(1 + psi01[0] + psi10[0] - psi11[0]) ** 2  # bell state fidelity
 
 
-    def asym_return_fidel(self, phases=None, dt=None, omega1_scale=1, omega2_scale=1):
-        psi01 = self.initial_psi01.copy()
-        psi10 = self.initial_psi01.copy()
-        psi11 = self.initial_psi11.copy()
-        for phi in phases:
-            U01 = scipy.linalg.expm(-1j * self.H01(phi, omega_scale=omega1_scale) * dt)
-            U10 = scipy.linalg.expm(-1j * self.H01(phi, omega_scale=omega2_scale,
-                                                   decay_rate=self.decay_rate2) * dt)
-            U11 = scipy.linalg.expm(-1j * self.H11(phi, omega1_scale=omega1_scale, omega2_scale= omega2_scale) * dt)
-            psi01 = U01 @ psi01
-            psi10 = U10 @ psi10
-            psi11 = U11 @ psi11
-        # remove global phase
-        gp1 = psi01[0] / np.abs(psi01[0])
-        gp2 = psi10[0] / np.abs(psi10[0])
-        psi01 /= gp1
-        psi10 /= gp2
-        psi11 /= gp1
-        psi11 /= gp2
-        return self.bell_state_fidelity(psi10, psi01, psi11), (gp1,gp2)  # returns [fidelity, rotation_phase]
+    def asym_return_fidel(self, phases=None, dt=None, omega1_scale=1, omega2_scale=1,
+                          phase_corrections=None):
+        """Calibrate nominal phases, or evaluate with fixed supplied corrections."""
+        n01 = [0, 1] if len(self.initial_psi01) == 2 else [0, 1, 1]
+        if len(self.initial_psi11) == 2:
+            n11 = [0, 1]
+        elif len(self.initial_psi11) == 4:
+            n11 = [0, 1, 1, 2]
+        else:
+            n11 = [0, 1, 1, 2, 2, 2, 1, 1, 2]
+        psi01 = propagate_phase_modulated(self.H01(0, omega_scale=omega1_scale), n01, phases, dt)
+        psi10 = propagate_phase_modulated(self.H01(0, omega_scale=omega2_scale,
+                                                   decay_rate=self.decay_rate2), n01, phases, dt)
+        psi11 = propagate_phase_modulated(self.H11(0, omega1_scale, omega2_scale), n11, phases, dt)
+        return fidelity_from_returns(psi01[0], psi10[0], psi11[0],
+                                     phase_corrections, self.fidelity_metric)
 
-
-    def return_fidel(self, phases=None, dt=None, omega_scale=1):
-        psi01 = self.initial_psi01.copy()
-        psi11 = self.initial_psi11.copy()
-        for phi in phases:
-            U01 = scipy.linalg.expm(-1j * self.H01(phi, omega_scale=omega_scale) * dt)
-            U11 = scipy.linalg.expm(-1j * self.H11(phi, omega1_scale=omega_scale, omega2_scale= omega_scale) * dt)
-            psi01 = U01 @ psi01
-            psi11 = U11 @ psi11
-        # remove global phase
-        gp = psi01[0] / np.abs(psi01[0])
-        psi01 /= gp
-        psi11 /= gp ** 2
-        return self.bell_state_fidelity(psi01, psi01, psi11), gp  # returns [fidelity, rotation_phase]
+    def return_fidel(self, phases=None, dt=None, omega_scale=1, phase_corrections=None):
+        fidelity, corrections = self.asym_return_fidel(
+            phases, dt, omega_scale, omega_scale, phase_corrections)
+        return fidelity, corrections[0]
 
 class LeakageHamiltonians(Hamiltonians):
     """
@@ -202,21 +206,42 @@ class LeakageHamiltonians(Hamiltonians):
         """Re-derive normalized / derived parameters"""
         assert self.blockade_inf in (0, 1), "blockade_inf must be 0 (finite blockade) or 1 (infinite blockade)"
         self.normalized_blockade = self.blockade / self.Omega_Rabi1
+        self.normalized_blockade_31 = self.blockade_31 / self.Omega_Rabi1   # (3/2,1/2) pair
+        self.normalized_blockade_11 = self.blockade_11 / self.Omega_Rabi1   # (1/2,1/2) pair
         self.initial_psi01 = np.array([1, 0,0], dtype=complex)
         if self.blockade_inf == 1:
             self.initial_psi11 = np.array([1, 0,0,0], dtype=complex)
         else:
             self.initial_psi11 = np.array([1, 0, 0, 0, 0, 0, 0, 0, 0], dtype=complex)
-
         self.decay_rate = (1 / self.r_lifetime) / self.Omega_Rabi1
         self.decay_rate2 = (1 / self.r_lifetime2) / self.Omega_Rabi1
+
+    def leak_population(self, phases=None, dt=None):
+        """End-of-gate population left in the mj=1/2 leak (r') states, averaged over the four
+        computational basis inputs {00,01,10,11} (|00> contributes 0).
+
+        This is >= 0 by construction, so it is a well-defined leakage error even in the
+        strong-mixing regime where the baseline-subtracted definition (infid_base9 -
+        infid_4level) goes negative because the 9-level-optimized pulse makes the 4-level
+        baseline worse.  Single-atom leg basis [|1>, r, r']: the leak state is index 2.
+        9-level |11> basis [11, r., .r, rr, r'r, rr', r'., .r', r'r']: leak states are 4..8.
+        """
+        n01 = [0, 1, 1]
+        n11 = [0, 1, 1, 2, 2, 2, 1, 1, 2]
+        psi01 = propagate_phase_modulated(self.H01(0), n01, phases, dt)
+        psi10 = propagate_phase_modulated(self.H01(0, decay_rate=self.decay_rate2), n01, phases, dt)
+        psi11 = propagate_phase_modulated(self.H11(0), n11, phases, dt)
+        leak01 = abs(psi01[2]) ** 2
+        leak10 = abs(psi10[2]) ** 2
+        leak11 = sum(abs(psi11[k]) ** 2 for k in (4, 5, 6, 7, 8))
+        return float((leak01 + leak10 + leak11) / 4.0)
 
     def H11(self, phase_i, omega1_scale: float = 1.0, omega2_scale: float = 1.0):
         """Two-atom Hamiltonian at a given phase (Hermitian)."""
         Omega1 = omega1_scale * np.exp(1j * phase_i) / 2
         Omega2 = omega2_scale * np.exp(1j * phase_i) / 2
-        l_Omega1 = Omega1 / np.sqrt(3)
-        l_Omega2 = Omega2 / np.sqrt(3)   # atom 2's leak drive follows atom 2's Rabi
+        l_Omega1 = self.leak_scale * Omega1 / np.sqrt(3)
+        l_Omega2 = self.leak_scale * Omega2 / np.sqrt(3)   # atom 2's leak drive follows atom 2's Rabi
         Delta1 = self.Delta1 / self.Omega_Rabi1
         Stark1 = self.Stark1 / self.Omega_Rabi1
         Stark2 = self.Stark2 / self.Omega_Rabi1
@@ -228,17 +253,19 @@ class LeakageHamiltonians(Hamiltonians):
             ], complex)
             decay_matrix = np.diag([0, -1j * self.decay_rate / 2])
         else:
-            B = self.normalized_blockade
+            B = self.normalized_blockade          # (3/2,3/2) gate-gate pair, on |r1 r1> (state 3)
+            B_31 = self.normalized_blockade_31    # (3/2,1/2) gate-leak pair, on |gate,leak> (states 4,5)
+            B_11 = self.normalized_blockade_11    # (1/2,1/2) leak-leak pair, on |r2 r2> (state 8)
             H = np.array([
                 [0, Omega1, Omega2, 0, 0, 0, l_Omega1, l_Omega2, 0],
                 [np.conj(Omega1), Delta1 + Stark1, 0, Omega2, 0 ,l_Omega2, 0, 0, 0],
                 [np.conj(Omega2), 0, Delta1 + Stark2, Omega1, l_Omega1, 0, 0, 0, 0],
                 [0, np.conj(Omega2), np.conj(Omega1), 2 * Delta1 + Stark1 + Stark2 + B, 0, 0, 0, 0, 0],
-                [0 ,0, np.conj(l_Omega1), 0 , 2*Delta1+Stark1+Stark2+mf_split, 0, np.conj(Omega2), 0, 0],
-                [0, np.conj(l_Omega2), 0, 0, 0, 2*Delta1+Stark1+Stark2+mf_split, 0, np.conj(Omega1), 0],
+                [0 ,0, np.conj(l_Omega1), 0 , 2*Delta1+Stark1+Stark2+mf_split+B_31, 0, np.conj(Omega2), 0, 0],
+                [0, np.conj(l_Omega2), 0, 0, 0, 2*Delta1+Stark1+Stark2+mf_split+B_31, 0, np.conj(Omega1), 0],
                 [np.conj(l_Omega1), 0, 0, 0, Omega2, 0, Delta1+Stark1+mf_split, 0, l_Omega2],
                 [np.conj(l_Omega2), 0, 0, 0, 0, Omega1, 0, Delta1+Stark2+mf_split, l_Omega1],
-                [0, 0, 0, 0, 0, 0, np.conj(l_Omega2), np.conj(l_Omega1), B+Stark1+Stark2+2*Delta1+2*mf_split]
+                [0, 0, 0, 0, 0, 0, np.conj(l_Omega2), np.conj(l_Omega1), B_11+Stark1+Stark2+2*Delta1+2*mf_split]
             ], complex)
             decay_matrix = np.diag([0, self.decay_rate, self.decay_rate2, self.decay_rate + self.decay_rate2,
                                     self.decay_rate + self.decay_rate2, self.decay_rate + self.decay_rate2, self.decay_rate,
@@ -254,7 +281,7 @@ class LeakageHamiltonians(Hamiltonians):
         """
         Omega1 = omega_scale * np.exp(1j * phase_i) / 2
         Delta1 = self.Delta1 / self.Omega_Rabi1
-        Omega2 = omega_scale/ np.sqrt(3) * np.exp(1j * phase_i) / 2
+        Omega2 = self.leak_scale * omega_scale / np.sqrt(3) * np.exp(1j * phase_i) / 2
         # The leak level sits mj12_split above the gate level, so the laser detuning from it is
         # Delta1 + mj12_split. H11 has always had this (its single-leak diagonals are
         # Delta1 + Stark + mf_split); H01 used mj12_split alone, which is invisible at
