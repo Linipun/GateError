@@ -165,6 +165,7 @@ if len(arg) > 2:
     result = f'result_cos{N_COSINES}_hf{_hftag}_d{atom_d:g}_T{pulse_time:g}'
     if GATE_MODEL == "noleak":
         result += '_noleak'
+    result += os.environ.get("BUDGET_RESULT_SUFFIX", "")   # optional dir suffix for study runs
     os.makedirs(result, exist_ok=True)
 Omega_Rabi= 10*2*np.pi  #MHz
 Bz = 10 #G
@@ -177,8 +178,15 @@ edc_fluc   = float(os.environ.get("BUDGET_EDC_FLUC_VCM",  edc_fluc))   # quasi-s
 ### parameters ####
 
 
-f_Rabis = (np.array([_single_f_rabi]) if _single_f_rabi is not None
-           else np.linspace(2, 40, 20))
+# Omega/2pi sweep [MHz].  BUDGET_FRABI_RANGE="start,stop,num" narrows it (study knob); default full.
+_fr_env = os.environ.get("BUDGET_FRABI_RANGE")
+if _single_f_rabi is not None:
+    f_Rabis = np.array([_single_f_rabi])          # single-Omega (cluster) mode
+elif _fr_env:
+    _s = _fr_env.split(",")
+    f_Rabis = np.linspace(float(_s[0]), float(_s[1]), int(_s[2]))
+else:
+    f_Rabis = np.linspace(2, 40, 20)
 # f_Rabis = np.array([1.5])
 
 
@@ -270,7 +278,15 @@ z2 = c2['z']
 rabi = np.sqrt(relative_gaussian_beam_intensity(0, 0, 0-atom_d/2, w0_rydberg, lambda_rydberg))
 rabis1 = np.sqrt(relative_gaussian_beam_intensity(x1, z1, y1-atom_d/2, w0_rydberg, lambda_rydberg))/rabi
 rabis2 = np.sqrt(relative_gaussian_beam_intensity(x2-atom_d, z2, y2+atom_d/2, w0_rydberg, lambda_rydberg))/rabi
-blockades = find_blockade_Mrad(atom_name, n, ds)   # np.interp is vectorised
+blockades = find_blockade_Mrad(atom_name, n, ds)   # B(3/2,3/2) gate blockade, sampled (np.interp)
+# The mj-pair (leak) blockades B(3/2,1/2) and B(1/2,1/2) scale with the same interatomic distance
+# (all ~C6/r^6), so the thermal sample ds fluctuates them too -- sample them on the same ds instead
+# of pinning them at the nominal atom_d.  BUDGET_SAMPLE_MJ_BLOCKADE=0 restores the fixed-nominal.
+_SAMPLE_MJ_BL = os.environ.get("BUDGET_SAMPLE_MJ_BLOCKADE", "1").strip().lower() not in ("0", "false", "no", "off")
+blockades_31 = (find_blockade_mj_Mrad(n, ds, 0.5, 1.5, fallback=blockade_31_mrad)
+                if _SAMPLE_MJ_BL else blockade_31_mrad)   # B(3/2,1/2), per-sample
+blockades_11 = (find_blockade_mj_Mrad(n, ds, 0.5, 0.5, fallback=blockade_11_mrad)
+                if _SAMPLE_MJ_BL else blockade_11_mrad)   # B(1/2,1/2), per-sample
 
 rng = np.random.default_rng()
 
@@ -289,7 +305,7 @@ rydberg_slope = atom.getZeemanEnergyShift(l=l, j=j, mj=mj, magneticFieldBz=1e-4)
 zeeman_slope = (rydberg_slope - ground_slope) * 2 * np.pi / 1e6
 
 
-def _optimize_phase_ncos(H_gen, N, rng, seed_x=None, nstart=4):
+def _optimize_phase_ncos(H_gen, N, rng, seed_x=None, nstart=None):
     """Optimize an N-cosine (CRAB) phase profile against H_gen (haar; decay off when H_gen's
     r_lifetime is set to ~inf, which the scan now does so the objective is the coherent error).
 
@@ -298,6 +314,8 @@ def _optimize_phase_ncos(H_gen, N, rng, seed_x=None, nstart=4):
     random restarts -- robust against the local-minimum jaggedness of the single BFGS start.
     Returns (best_params, phase_array, dt).
     """
+    if nstart is None:                                     # BUDGET_NSTART: study speed knob
+        nstart = int(os.environ.get("BUDGET_NSTART", 4))   # default 4 random restarts (robust)
     pt, res = H_gen.pulse_time, H_gen.resolution
 
     def to_phase(p):
@@ -462,14 +480,16 @@ for Omega_Rabi in Omega_Rabis:
     # --- motion, 9-level.  The same position sample sets both the blockade (dV) and the Rabi
     # scalings (dOmega), so the TOTAL uses the joint channel; dV and dOmega are reported
     # separately only for the breakdown.  Fixed nominal-phase calibration throughout.
-    def _motion(bl, r1, r2):
+    def _motion(bl, b31, b11, r1, r2):
         return batch_infidelity_9(phase, dt, Omega_Rabi, bl, 0.0, r1, r2, HF_split, 10e9, 10e9,
-                                  blockade_31=blockade_31_mrad, blockade_11=blockade_11_mrad,
+                                  blockade_31=b31, blockade_11=b11,
                                   metric="haar", phase_corrections=nominal_phase_9,
                                   leak_scale=EVAL_LEAK_SCALE)
-    infids_motion = np.mean(_motion(blockades, rabis1, rabis2)) - infid_base9
-    infids_motion_blockade = np.mean(_motion(blockades, 1.0, 1.0)) - infid_base9
-    infids_motion_rabi = np.mean(_motion(blockade_mrad, rabis1, rabis2)) - infid_base9
+    # joint and blockade-only sample ALL blockades (B33 + both mj-pairs) from the same ds; rabi-only
+    # pins every blockade at nominal to isolate the beam-intensity (Rabi) fluctuation.
+    infids_motion = np.mean(_motion(blockades, blockades_31, blockades_11, rabis1, rabis2)) - infid_base9
+    infids_motion_blockade = np.mean(_motion(blockades, blockades_31, blockades_11, 1.0, 1.0)) - infid_base9
+    infids_motion_rabi = np.mean(_motion(blockade_mrad, blockade_31_mrad, blockade_11_mrad, rabis1, rabis2)) - infid_base9
     infids_motion_joint1.append(infids_motion)
     infids_motion_blockade1.append(infids_motion_blockade)
     infids_motion_rabi1.append(infids_motion_rabi)
@@ -595,6 +615,7 @@ config = dict(
     trap_depth_uK=float(trap_depth),
     lambda_trap_um=float(lambda_trap),
     w0_trap_um=float(w0_trap),
+    sample_mj_blockade=bool(_SAMPLE_MJ_BL),   # mj-pair blockades B31/B11 sampled with ds vs fixed nominal
     edc_fluc_V_per_cm=float(edc_fluc),
     edc_fluc_fast_V_per_cm=float(edc_fluc_fast),
     efield_range_Hz=float(efield_range),

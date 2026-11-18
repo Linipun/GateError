@@ -25,15 +25,24 @@ import numpy as np
 CASES = [                       # (gate_model, N_cosines, HF_MHz, pulse_time)
     ("noleak", 1, 0,   7.65),   # 4-level design (1-cosine, T=7.65), no shiftout
     ("noleak", 1, 470, 7.65),   # 4-level design, shiftout
-    ("leak",   4, 470, 9.17),   # 9-level leak-aware (N=4), shiftout  (T* from the T-scan)
-    ("leak",   4, 0,   12.2),   # 9-level leak-aware, no shiftout     (T* from the T-scan)
+    ("leak",   6, 470, 9),      # 9-level leak-aware (N=6), shiftout    (shortest robustly-formed T; min decay)
+    ("leak",   6, 0,   9),      # 9-level leak-aware (N=6), no shiftout (shortest robustly-formed T; min decay)
 ]
-F_RABIS = np.linspace(2, 40, 20)   # Omega/2pi [MHz]
+F_RABIS = np.linspace(2, 20, 20)            # Omega/2pi [MHz], default sweep (cases 2-4): 2-20 MHz
+# The 4-level (noleak) design WITHOUT shiftout is only viable at LOW Rabi: the leak mj=1/2 state
+# sits at the bare -18.7 MHz Zeeman splitting, so the drive must stay well below it or it crosses
+# the leak resonance.  Scan that one case over 0.5-2.0 MHz instead.
+F_RABIS_4LVL_NOSHIFT = np.linspace(0.5, 2.0, 20)
+
+def _rabi_range(gm, HF):
+    return F_RABIS_4LVL_NOSHIFT if (gm == "noleak" and HF == 0) else F_RABIS
 
 _here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(_here, "params.txt"), "w") as f:
     for gm, N, HF, T in CASES:
-        for fr in F_RABIS:
+        for fr in _rabi_range(gm, HF):
             f.write(f"{gm} {N} {HF} {T:g} {fr:g}\n")
-print(f"wrote {os.path.join(_here, 'params.txt')}: "
-      f"{len(CASES)} cases x {len(F_RABIS)} Rabi = {len(CASES) * len(F_RABIS)} jobs")
+_total = sum(len(_rabi_range(gm, HF)) for gm, N, HF, T in CASES)
+print(f"wrote {os.path.join(_here, 'params.txt')}: {len(CASES)} cases, {_total} jobs "
+      f"(4-level no-shiftout Rabi {F_RABIS_4LVL_NOSHIFT[0]:g}-{F_RABIS_4LVL_NOSHIFT[-1]:g} MHz; "
+      f"others {F_RABIS[0]:g}-{F_RABIS[-1]:g} MHz)")

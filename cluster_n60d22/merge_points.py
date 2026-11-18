@@ -7,14 +7,14 @@ import json, glob, os, math
 import numpy as np
 
 CASES = {   # label -> result dir (matches gen_params.py CASES + the scan's auto-tag)
-    "4level_noshiftout": "result_cos1_hfnone_d2.2_T7.65_noleak",   # noleak, HF=0
-    "4level_shiftout":   "result_cos1_hf470_d2.2_T7.65_noleak",    # noleak, HF=470
-    "9level_shiftout":   "result_cos4_hf470_d2.2_T9.17",           # leak,   HF=470
-    "9level_noshiftout": "result_cos4_hfnone_d2.2_T12.2",          # leak,   HF=0
+    "4level_noshiftout": "result_cos1_hfnone_d2.5_T7.65_noleak",   # noleak, HF=0
+    "4level_shiftout":   "result_cos1_hf470_d2.5_T7.65_noleak",    # noleak, HF=470
+    "9level_shiftout":   "result_cos6_hf470_d2.5_T9",              # leak,   HF=470  (N6 T9)
+    "9level_noshiftout": "result_cos6_hfnone_d2.5_T9",             # leak,   HF=0    (N6 T9)
 }
 CH = ["TO", "leakage", "blockade", "rabi", "motion_joint", "detuning", "efield", "bfield",
       "doppler", "efield_fluc", "vnoise", "RIN", "decay", "total"]
-OUT = "noisy_budget_n60d22_flatnoise.json"
+OUT = "noisy_budget_n60d25_flatnoise.json"
 
 
 def sig(x, n=4):
@@ -68,7 +68,7 @@ for label, d in CASES.items():
           f"(gate_model={cfg.get('gate_model')}, HF={cfg.get('mj_leak_split_MHz')})")
 
 json.dump({
-    "description": ("Cs n=60 CZ, d=2.2um, haar, FULL budget with FLAT laser noise "
+    "description": ("Cs n=60 CZ, d=2.5um, haar, blockade position sampling ON, FULL budget with FLAT laser noise "
                     "(RIN 0.5%, frequency 1000 Hz^2/Hz). Four cases: {4-level design / 9-level "
                     "leak-aware} x {shiftout HF=470 / no-shiftout HF=None}. noleak = optimize "
                     "4-level Hamiltonian, evaluate+quantify leakage 9-level."),
