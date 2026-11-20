@@ -1,0 +1,36 @@
+# HTCondor: Cs n=70, d=2.4 um -- FOUR cases x 20 Rabi = 80 jobs.
+# Full error budget with FLAT ("ideal") laser noise: RIN = 0.5%, frequency noise = 1000 Hz^2/Hz.
+#
+#   EDIT the two /ABSOLUTE/PATH/TO/GateErrorSim strings below, then from the repo root:
+#     python cluster_n70/gen_params.py                  # writes cluster_n70/params.txt
+#     mkdir -p cluster_n70/logs
+#     # PRE-WARM the ARC cache ONCE (so the 80 jobs only READ the DB and do not lock):
+#     python budget_1photon_scan_leakage.py "70, 2.4, 1, 0, 1000, 7.65, 20" noleak
+#     rm -rf result_cos1_hfnone_d2.4_T7.65_noleak/point_O20.json
+#     condor_submit cluster_n70/run.sub                 # 80 jobs
+#     # ... wait (condor_q) ...
+#     python cluster_n70/merge_points.py                # -> noisy_budget_n70d24_flatnoise.json
+
+universe     = vanilla
+executable   = cluster_n70/run_point.sh
+# SEPARATE space-separated tokens (NOT a comma-string: HTCondor mangles commas/quotes).
+# Order:  gate_model  N_cosines  HF_MHz  pulse_time  f_Rabi_MHz  num_samples
+# run_point.sh assembles the scan's comma argv string and passes gate_model as the 2nd CLI arg.
+arguments    = "$(GM) $(N) $(HF) $(T) $(FRABI) 1000000"
+
+initialdir   = /ABSOLUTE/PATH/TO/GateErrorSim                        # <-- EDIT (repo root)
+# FLAT laser noise (measured PSDs OFF, freq 1000 Hz^2/Hz, RIN 0.5%); full blockade position sampling ON.
+environment  = "LEAKAGE_REPO=/ABSOLUTE/PATH/TO/GateErrorSim BUDGET_MEASURED_NOISE=0 BUDGET_F_HZ_HZ2=1000 BUDGET_RIN_STRENGTH=2.5e-5 BUDGET_SAMPLE_MJ_BLOCKADE=1"   # <-- EDIT path
+getenv       = true          # inherit your shell env so python/ARC/numpy are found
+
+request_cpus   = 1
+request_memory = 3 GB        # peak ~1.5-2 GB (100k-sample propagation chunk); 3 GB gives headroom
+request_disk   = 2 GB
+
+output = cluster_n70/logs/$(GM)_N$(N)_HF$(HF)_O$(FRABI).out
+error  = cluster_n70/logs/$(GM)_N$(N)_HF$(HF)_O$(FRABI).err
+log    = cluster_n70/logs/run.log
+
+max_retries = 3              # auto-requeue a job that trips a transient ARC SQLite lock
+
+queue GM, N, HF, T, FRABI from cluster_n70/params.txt
