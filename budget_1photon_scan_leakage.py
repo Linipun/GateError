@@ -48,6 +48,7 @@ except ImportError:                                     # older linear_response.
         return _np.array([response_G13(Oseq, S, float(w), dt) for w in _np.atleast_1d(omegas)])
 from budget_1photon_optimize import batch_infidelity_9
 from gate_propagation import centered_quadratic_stark_shift
+from thermal_motion import harmonic_trap_state, sampling_generators, validate_motion_model
 import numpy as np
 import matplotlib.pyplot as plt
 from arc import *
@@ -160,12 +161,20 @@ if len(arg) > 5:
 # Single-Omega (cluster) mode: arg[6] = one f_Rabi [MHz].  The scan then does just that point
 # and writes a compact per-point JSON (point_O<f>.json) instead of the full sweep + PDF.
 _single_f_rabi = float(arg[6]) if len(arg) > 6 else None
+MOTION_MODEL = validate_motion_model(os.environ.get("BUDGET_MOTION_MODEL", "classical"))
+_motion_seed_env = os.environ.get("BUDGET_MC_SEED")
+MC_SEED = None if _motion_seed_env is None else int(_motion_seed_env)
+rng_position, rng = sampling_generators(MC_SEED)
 if len(arg) > 2:
     _hftag = 'none' if (len(arg) > 3 and arg[3] == 0) else (str(int(arg[3])) if len(arg) > 3 else 'cfg')
     result = f'result_cos{N_COSINES}_hf{_hftag}_d{atom_d:g}_T{pulse_time:g}'
     if GATE_MODEL == "noleak":
         result += '_noleak'
     result += os.environ.get("BUDGET_RESULT_SUFFIX", "")   # optional dir suffix for study runs
+    os.makedirs(result, exist_ok=True)
+if MOTION_MODEL != "classical":
+    # Quantum runs must not replace an existing classical result by default.
+    result += '_quantum_thermal'
     os.makedirs(result, exist_ok=True)
 Omega_Rabi= 10*2*np.pi  #MHz
 Bz = 10 #G
@@ -175,6 +184,8 @@ trap_depth = 1000 #uK
 T_atom     = float(os.environ.get("BUDGET_T_ATOM_UK",    T_atom))      # atom temperature [uK]
 trap_depth = float(os.environ.get("BUDGET_TRAP_DEPTH_UK", trap_depth)) # trap depth [uK]
 edc_fluc   = float(os.environ.get("BUDGET_EDC_FLUC_VCM",  edc_fluc))   # quasi-static E-field RMS [V/cm]
+w0_rydberg = float(os.environ.get("BUDGET_W0_RYDBERG_UM", w0_rydberg)) # UV (319nm) excitation beam waist [um]
+w0_trap    = float(os.environ.get("BUDGET_W0_TRAP_UM",    w0_trap))    # optical trap beam waist [um]
 ### parameters ####
 
 
@@ -260,14 +271,16 @@ efield_fluc_1photon = []
 pulse_records = []   # per-Omega optimized phase profile (time series) + cosine params
 
 Omega_Rabis = 2 * np.pi * f_Rabis
-sigma_r = sigma_r_um(T_atom, trap_depth, w0_trap)
-sigma_z = sigma_z_um(T_atom, trap_depth, w0_trap, lambda_trap)
+motion_state = harmonic_trap_state(T_atom, trap_depth, w0_trap, lambda_trap,
+                                   m_atom, model=MOTION_MODEL)
+sigma_r = motion_state.sigma_position_um[0]
+sigma_z = motion_state.sigma_position_um[2]
 ds, c1, c2, = sample_pair_distances(
     n_samples=num_samples,
     sigma_r=sigma_r,
     sigma_z=sigma_z,
     x_offset=atom_d,
-    rng=None
+    rng=rng_position
 )
 x1 = c1['x']
 y1 = c1['y']
@@ -288,11 +301,12 @@ blockades_31 = (find_blockade_mj_Mrad(n, ds, 0.5, 1.5, fallback=blockade_31_mrad
 blockades_11 = (find_blockade_mj_Mrad(n, ds, 0.5, 0.5, fallback=blockade_11_mrad)
                 if _SAMPLE_MJ_BL else blockade_11_mrad)   # B(1/2,1/2), per-sample
 
-rng = np.random.default_rng()
-
-# Doppler width (rad/us) for the velocity component along the excitation beam.
-doppler_rms = (2 * np.pi / (lambda_rydberg * 1e-6)
-               * np.sqrt(kb * (T_atom * 1e-6) / m_atom) / 1e6)
+# Geometry above uses the UV propagation coordinate y, radial to the trap axis z.
+# Keep this direction explicit: quantum thermal velocity widths are anisotropic.
+UV_DIRECTION_TRAP_AXES = (0., 1., 0.)
+doppler_rms = motion_state.doppler_rms_rad_per_us(lambda_rydberg, UV_DIRECTION_TRAP_AXES)
+print(f'Motion: {MOTION_MODEL}; position RMS [um]={motion_state.sigma_position_um}; '
+      f'velocity RMS [m/s]={motion_state.sigma_velocity_m_s}; MC seed={MC_SEED}')
 
 # Linearize the gate transition's Zeeman shift about Bz: Rydberg nP3/2 mj=3/2 minus the
 # ground clock state (upper hyperfine, m_F = 0).  Slope in rad/us per Gauss.
@@ -345,8 +359,10 @@ def _optimize_phase_ncos(H_gen, N, rng, seed_x=None, nstart=None):
             g += [rng.uniform(-1.2, 1.2), rng.uniform(0.4, 2.5), rng.uniform(-np.pi, np.pi)]
         guesses.append(np.array(g))
     best = None
+    _mit = int(os.environ.get("BUDGET_OPT_MAXITER", "0")) or None     # cap BFGS iters (study speed knob)
+    _opts = {"maxiter": _mit} if _mit else None
     for g in guesses:
-        r = opt.minimize(objective, g, method="BFGS")
+        r = opt.minimize(objective, g, method="BFGS", options=_opts)
         if best is None or r.fun < best.fun:
             best = r
     ph, dt = to_phase(best.x)
@@ -615,6 +631,11 @@ config = dict(
     trap_depth_uK=float(trap_depth),
     lambda_trap_um=float(lambda_trap),
     w0_trap_um=float(w0_trap),
+    motion_model=MOTION_MODEL,
+    mc_seed=MC_SEED,
+    motion_sampling=dict(**motion_state.metadata(),
+                         uv_direction_trap_axes=list(UV_DIRECTION_TRAP_AXES),
+                         doppler_rms_rad_per_us=float(doppler_rms)),
     sample_mj_blockade=bool(_SAMPLE_MJ_BL),   # mj-pair blockades B31/B11 sampled with ds vs fixed nominal
     edc_fluc_V_per_cm=float(edc_fluc),
     edc_fluc_fast_V_per_cm=float(edc_fluc_fast),

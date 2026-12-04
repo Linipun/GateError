@@ -1,0 +1,9 @@
+{
+  "thermal_motion.py": "549e5d952a422137f272662046719968835da59cef5f57d91a2b439b45d6d0ee",
+  "budget_1photon_scan_leakage.py": "7e3b4ab215ae3cf571a1643f03c6453f62ebd4e315306d957f8ae863a2dd8a1f",
+  "tests/test_thermal_motion.py": "00a322ac05bdf9c926a76b03d40de6f94d88b6a9ca0dacf333aa1b94b99632c8",
+  "studies/quantum_motion/compare.py": "704c855e68f5baa30f0663fe36a5e0916b7981ebe1df3da73bcb1cd31b7e9383",
+  "studies/quantum_motion/summarize.py": "e0602ea20bd9b9064d5916babbaa64e238230601cee5b9c23975b8ef3f468476",
+  "studies/quantum_motion/README.txt": "5d452eefc067ff484a326c3dcfe89912852d2f60eac0991713773d1dbd2382c1",
+  "studies/quantum_motion/REPORT.txt": "1cce2392d32ea1f8ae320d400c7e6fa356e3ae1e328ae7bad5bc3665182b2c36"
+}
